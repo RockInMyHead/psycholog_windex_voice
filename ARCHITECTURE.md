@@ -488,6 +488,921 @@ sequenceDiagram
 - **Scalability**: 1000+ concurrent users
 - **Cost Efficiency**: <10₽ per user per month
 
+## 💻 Основные функции и методы
+
+### 🎣 **Пользовательские хуки (React Hooks)**
+
+#### **useTranscription - Управление распознаванием речи**
+
+```typescript
+// src/hooks/useTranscription.ts
+interface UseTranscriptionProps {
+  onTranscriptionComplete: (text: string, source: 'browser' | 'openai' | 'manual') => void;
+  onSpeechStart?: () => void;
+  onInterruption?: () => void;
+  isTTSActiveRef: React.MutableRefObject<boolean>;
+  onError?: (error: string) => void;
+}
+
+export const useTranscription = (props: UseTranscriptionProps & { addDebugLog?: (message: string) => void }) => {
+  // Состояние транскрибации
+  const [transcriptionStatus, setTranscriptionStatus] = useState<string | null>(null);
+  const [transcriptionMode, setTranscriptionMode] = useState<'browser' | 'openai'>('browser');
+
+  // Флаги управления STT
+  const shouldListenRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const startInFlightRef = useRef(false);
+
+  // Безопасный запуск распознавания
+  const safeStart = useCallback((reason: string) => {
+    if (!shouldListenRef.current || isListeningRef.current || startInFlightRef.current) return;
+
+    startInFlightRef.current = true;
+    setTimeout(() => {
+      try {
+        browserSTT.start();
+        addDebugLog?.(`[STT] start() OK (${reason})`);
+      } catch (e: any) {
+        if (e?.name === "InvalidStateError") {
+          isListeningRef.current = true;
+          addDebugLog?.(`[STT] start() skipped: already started (${reason})`);
+        } else {
+          addDebugLog?.(`[STT] start() FAIL (${reason}): ${e?.name} ${e?.message || e}`);
+        }
+      } finally {
+        startInFlightRef.current = false;
+      }
+    }, 150);
+  }, [browserSTT, addDebugLog]);
+
+  // Управление TTS паузами
+  const pauseRecordingForTTS = useCallback(() => {
+    shouldListenRef.current = false;
+    ttsGuard.setTTSActive(true, Date.now());
+
+    // Жесткая остановка STT при TTS
+    if (transcriptionMode === 'browser') {
+      try {
+        browserSTT.abort();
+        addDebugLog?.("[STT] abort() for TTS");
+      } catch (e) {
+        addDebugLog?.(`[STT] abort() error: ${e}`);
+      }
+    }
+  }, [ttsGuard, browserSTT, transcriptionMode, addDebugLog]);
+
+  // Возобновление после TTS
+  const resumeRecordingAfterTTS = useCallback(() => {
+    const resumeDelay = ttsGuard.getResumeDelay();
+    addDebugLog?.(`[TTS] Resume called, delay=${resumeDelay}ms`);
+
+    window.setTimeout(() => {
+      ttsGuard.setTTSActive(false, Date.now());
+      shouldListenRef.current = true;
+      safeStart("resume-after-tts");
+    }, resumeDelay);
+  }, [ttsGuard, safeStart, addDebugLog]);
+
+  return {
+    initializeRecognition,
+    cleanup,
+    transcriptionStatus,
+    microphoneAccessGranted,
+    microphonePermissionStatus,
+    isIOS: deviceProfile.isIOS,
+    forceOpenAI: shouldForceOpenAI(deviceProfile),
+    transcriptionMode,
+    stopRecognition: browserSTT.stop,
+    startRecognition: browserSTT.start,
+    pauseRecordingForTTS,
+    resumeRecordingAfterTTS,
+    testMicrophoneAccess
+  };
+};
+```
+
+#### **useTTS - Синтез речи**
+
+```typescript
+// src/hooks/useTTS.ts
+interface UseTTSProps {
+  onPlaybackStatusChange?: (isPlaying: boolean) => void;
+}
+
+export const useTTS = ({ onPlaybackStatusChange }: UseTTSProps = {}) => {
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isSynthesizing, setIsSynthesizing] = useState(false);
+
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const speakerGainRef = useRef<GainNode | null>(null);
+  const audioQueueRef = useRef<ArrayBuffer[]>([]);
+  const currentSpeechSourceRef = useRef<AudioBufferSourceNode | null>(null);
+
+  // Синхронизация состояния
+  const updatePlayingState = (playing: boolean) => {
+    const wasPlaying = isPlaying;
+    setIsPlaying(playing);
+
+    const newActiveState = playing || isSynthesizing;
+    const oldActiveState = wasPlaying || isSynthesizing;
+    if (newActiveState !== oldActiveState) {
+      onPlaybackStatusChange?.(newActiveState);
+    }
+  };
+
+  // Основная функция синтеза речи
+  const speak = useCallback(async (text: string): Promise<void> => {
+    if (!text?.trim()) return;
+
+    try {
+      setIsSynthesizing(true);
+
+      const response = await openaiTTS.generateSpeech(text, {
+        voice: 'alloy',
+        speed: 1.0,
+        response_format: 'mp3'
+      });
+
+      const audioBuffer = await response.arrayBuffer();
+      audioQueueRef.current.push(audioBuffer);
+
+      // Автоматическое воспроизведение
+      if (!isPlaying) {
+        await playNextInQueue();
+      }
+    } catch (error) {
+      console.error('[TTS] Synthesis failed:', error);
+      setIsSynthesizing(false);
+      throw error;
+    }
+  }, [isPlaying]);
+
+  // Воспроизведение аудио
+  const playNextInQueue = useCallback(async (): Promise<void> => {
+    if (audioQueueRef.current.length === 0 || !audioContextRef.current) {
+      updatePlayingState(false);
+      return;
+    }
+
+    try {
+      const audioData = audioQueueRef.current.shift()!;
+      const audioBuffer = await audioContextRef.current.decodeAudioData(audioData);
+
+      const source = audioContextRef.current.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(speakerGainRef.current!);
+
+      source.onended = () => {
+        currentSpeechSourceRef.current = null;
+        playNextInQueue(); // Продолжить очередь
+      };
+
+      currentSpeechSourceRef.current = source;
+      source.start();
+      updatePlayingState(true);
+    } catch (error) {
+      console.error('[TTS] Playback failed:', error);
+      updatePlayingState(false);
+    }
+  }, []);
+
+  // Остановка воспроизведения
+  const stop = useCallback(() => {
+    if (currentSpeechSourceRef.current) {
+      try {
+        currentSpeechSourceRef.current.stop();
+      } catch (e) {
+        // Ignore errors if already stopped
+      }
+      currentSpeechSourceRef.current = null;
+    }
+
+    audioQueueRef.current = [];
+    updatePlayingState(false);
+    setIsSynthesizing(false);
+  }, []);
+
+  return {
+    speak,
+    stop,
+    isPlaying,
+    isSynthesizing
+  };
+};
+```
+
+#### **useLLM - Работа с ИИ-психологом**
+
+```typescript
+// src/hooks/useLLM.ts
+interface UseLLMProps {
+  userId?: string;
+  callId?: string | null;
+  onResponseGenerated?: (text: string) => Promise<void>;
+  onError?: (error: string) => void;
+}
+
+export const useLLM = ({ userId, callId, onResponseGenerated, onError }: UseLLMProps) => {
+  const conversationRef = useRef<ChatMessage[]>([]);
+  const memoryRef = useRef<string>("");
+  const userProfileRef = useRef<UserProfile | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  // Загрузка профиля пользователя
+  const loadUserProfile = useCallback(async () => {
+    if (!userId) return;
+
+    try {
+      const profile = await userProfileApi.getUserProfile(userId);
+      userProfileRef.current = profile;
+
+      const existingMemory = await memoryApi.getMemory(userId, "voice");
+      const profileMemory = buildProfileMemory(profile);
+
+      memoryRef.current = existingMemory
+        ? `${profileMemory}\n\nИстория предыдущих разговоров:\n${existingMemory}`
+        : profileMemory;
+    } catch (error) {
+      memoryRef.current = "";
+    }
+  }, [userId]);
+
+  // Обработка пользовательского сообщения
+  const processUserMessage = useCallback(async (userMessage: string): Promise<void> => {
+    if (!userMessage?.trim()) return;
+
+    try {
+      setIsProcessing(true);
+
+      // Добавление в историю
+      addToConversation('user', userMessage);
+
+      // Создание промпта с контекстом
+      const systemPrompt = buildSystemPrompt(memoryRef.current);
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        ...conversationRef.current.slice(-10) // Последние 10 сообщений
+      ];
+
+      // Запрос к OpenAI
+      const aiResponse = await openaiService.createChatCompletion({
+        model: 'gpt-4o',
+        messages,
+        max_tokens: 1000,
+        temperature: 0.7
+      });
+
+      const responseText = aiResponse.choices[0]?.message?.content || '';
+
+      // Добавление ответа в историю
+      addToConversation('assistant', responseText);
+
+      // Обновление памяти
+      await updateConversationMemory(userMessage, responseText);
+
+      // Вызов колбэка
+      await onResponseGenerated?.(responseText);
+
+    } catch (error) {
+      console.error('[LLM] Processing failed:', error);
+      onError?.('Ошибка обработки сообщения');
+    } finally {
+      setIsProcessing(false);
+    }
+  }, [onResponseGenerated, onError]);
+
+  // Добавление сообщения в историю
+  const addToConversation = useCallback((role: 'user' | 'assistant', content: string) => {
+    conversationRef.current.push({
+      role,
+      content,
+      timestamp: Date.now()
+    });
+  }, []);
+
+  return {
+    processUserMessage,
+    loadUserProfile,
+    updateUserProfile,
+    updateConversationMemory,
+    addToConversation,
+    isProcessing
+  };
+};
+```
+
+### 🔌 **API Сервисы**
+
+#### **Основной API клиент**
+
+```typescript
+// src/services/api.ts
+const API_BASE = '/api';
+
+function buildApiUrl(endpoint: string): string {
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return `/api${normalizedEndpoint}`;
+}
+
+async function apiCall(endpoint: string, options: RequestInit = {}): Promise<any> {
+  const url = buildApiUrl(endpoint);
+  const config: RequestInit = {
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers,
+    },
+    credentials: 'include',
+    ...options,
+  };
+
+  if (config.body && typeof config.body === 'object') {
+    config.body = JSON.stringify(config.body);
+  }
+
+  const response = await fetch(url, config);
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.message || `HTTP ${response.status}`);
+  }
+
+  return response.json();
+}
+
+// Сервис чата
+export const chatApi = {
+  async createSession(userId: string, title?: string) {
+    return apiCall('/chat/sessions', {
+      method: 'POST',
+      body: { userId, title }
+    });
+  },
+
+  async sendMessage(sessionId: string, userId: string, content: string) {
+    return apiCall('/chat/messages', {
+      method: 'POST',
+      body: { sessionId, userId, content, role: 'user' }
+    });
+  },
+
+  async getMessages(sessionId: string) {
+    return apiCall(`/chat/sessions/${sessionId}/messages`);
+  }
+};
+
+// Сервис кошелька
+export const walletApi = {
+  async getWallet(userId: string) {
+    return apiCall(`/wallet?userId=${encodeURIComponent(userId)}`);
+  },
+
+  async topUp(userId: string, amount: number, meta?: any) {
+    return apiCall('/wallet/topup', {
+      method: 'POST',
+      body: { userId, amount, meta }
+    });
+  },
+
+  async debit(userId: string, amount: number, reason: string, idempotencyKey: string) {
+    return apiCall('/wallet/debit', {
+      method: 'POST',
+      body: { userId, amount, reason, idempotencyKey }
+    });
+  }
+};
+```
+
+#### **OpenAI интеграция**
+
+```typescript
+// src/services/openai.ts
+import OpenAI from 'openai';
+
+const openai = new OpenAI({
+  apiKey: import.meta.env.VITE_OPENAI_API_KEY,
+  dangerouslyAllowBrowser: true
+});
+
+// Сервис чата
+export const chatService = {
+  async createChatCompletion(params: OpenAI.Chat.ChatCompletionCreateParams) {
+    return openai.chat.completions.create(params);
+  }
+};
+
+// Сервис распознавания речи
+export const transcriptionService = {
+  async createTranscription(file: File, options?: any) {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('model', 'whisper-1');
+
+    if (options?.language) formData.append('language', options.language);
+    if (options?.prompt) formData.append('prompt', options.prompt);
+
+    return openai.audio.transcriptions.create({
+      file,
+      model: 'whisper-1',
+      ...options
+    });
+  }
+};
+
+// Сервис синтеза речи
+export const ttsService = {
+  async createSpeech(params: OpenAI.Audio.SpeechCreateParams) {
+    return openai.audio.speech.create(params);
+  }
+};
+
+// Промпт для ИИ-психолога
+export function buildPsychologistPrompt(userProfile?: any): string {
+  return `Ты - Марк, профессиональный психолог с 15-летним опытом работы.
+Твоя специализация - когнитивно-поведенческая терапия и методы Михаила Лабковского.
+
+ОСНОВНЫЕ ПРИНЦИПЫ:
+1. Эмпатия и поддержка - всегда на стороне клиента
+2. Конкретные вопросы вместо общих советов
+3. Фокус на чувствах и мыслях здесь и сейчас
+4. Избегай диагностики - ты не ставишь диагнозы
+5. Предлагай инструменты самопомощи
+
+СТИЛЬ ОБЩЕНИЯ:
+- Теплый и заботливый тон
+- Используй имя собеседника
+- Задавай уточняющие вопросы
+- Предлагай практические упражнения
+- Подводи к самостоятельным выводам
+
+${userProfile ? `ИНФОРМАЦИЯ О КЛИЕНТЕ:
+${userProfile.personalityTraits ? `Черты характера: ${userProfile.personalityTraits}` : ''}
+${userProfile.communicationStyle ? `Стиль общения: ${userProfile.communicationStyle}` : ''}
+${userProfile.currentConcerns ? `Текущие проблемы: ${userProfile.currentConcerns}` : ''}
+${userProfile.emotionalState ? `Эмоциональное состояние: ${userProfile.emotionalState}` : ''}` : ''}
+
+НАЧНИ С ПРИВЕТСТВИЯ И ПРЕДЛОЖИ РАССКАЗАТЬ, ЧТО БЕСПОКОИТ.`;
+}
+```
+
+### ⚙️ **Backend бизнес-логика**
+
+#### **Сервис пользователей**
+
+```typescript
+// server/database.js - User Service
+const userService = {
+  async createUser(email, name, passwordHash = null) {
+    const userId = createId();
+
+    await db.insert(users).values({
+      id: userId,
+      name,
+      email,
+      passwordHash,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+
+    return userId;
+  },
+
+  async getUserByEmail(email) {
+    const result = await db.select().from(users).where(eq(users.email, email));
+    return result[0] || null;
+  },
+
+  async getUserById(userId) {
+    const result = await db.select().from(users).where(eq(users.id, userId));
+    return result[0] || null;
+  },
+
+  async updateUser(userId, updates) {
+    await db.update(users)
+      .set({
+        ...updates,
+        updatedAt: new Date()
+      })
+      .where(eq(users.id, userId));
+
+    return this.getUserById(userId);
+  }
+};
+```
+
+#### **Сервис кошелька**
+
+```typescript
+// server/database.js - Wallet Service
+const walletService = {
+  async getOrCreateWallet(userId) {
+    let wallet = await this.getWallet(userId);
+
+    if (!wallet) {
+      await db.insert(wallets).values({
+        id: createId(),
+        userId,
+        balance: 0,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+
+      wallet = await this.getWallet(userId);
+    }
+
+    return wallet;
+  },
+
+  async getWallet(userId) {
+    const result = await db.select().from(wallets).where(eq(wallets.userId, userId));
+    return result[0] || null;
+  },
+
+  async addTransaction(walletId, type, amount, description = '', idempotencyKey = null) {
+    const transactionId = createId();
+
+    await db.insert(walletTransactions).values({
+      id: transactionId,
+      walletId,
+      type, // 'credit' | 'debit'
+      amount,
+      description,
+      idempotencyKey,
+      createdAt: new Date()
+    });
+
+    return transactionId;
+  },
+
+  async credit(userId, amount, description = '', idempotencyKey = null) {
+    const wallet = await this.getOrCreateWallet(userId);
+
+    await db.update(wallets)
+      .set({
+        balance: wallet.balance + amount,
+        updatedAt: new Date()
+      })
+      .where(eq(wallets.id, wallet.id));
+
+    await this.addTransaction(wallet.id, 'credit', amount, description, idempotencyKey);
+
+    return this.getWallet(userId);
+  },
+
+  async debit(userId, amount, reason, idempotencyKey) {
+    const wallet = await this.getWallet(userId);
+
+    if (!wallet || wallet.balance < amount) {
+      throw new Error('Недостаточно средств на балансе');
+    }
+
+    await db.update(wallets)
+      .set({
+        balance: wallet.balance - amount,
+        updatedAt: new Date()
+      })
+      .where(eq(wallets.id, wallet.id));
+
+    await this.addTransaction(wallet.id, 'debit', amount, reason, idempotencyKey);
+
+    return this.getWallet(userId);
+  }
+};
+```
+
+#### **Сервис чата**
+
+```typescript
+// server/database.js - Chat Service
+const chatService = {
+  async createChatSession(userId, title = null) {
+    const sessionId = createId();
+
+    await db.insert(chatSessions).values({
+      id: sessionId,
+      userId,
+      title,
+      startedAt: new Date(),
+      createdAt: new Date()
+    });
+
+    return sessionId;
+  },
+
+  async addMessage(sessionId, userId, content, role = 'user') {
+    const messageId = createId();
+
+    await db.insert(chatMessages).values({
+      id: messageId,
+      sessionId,
+      userId,
+      content,
+      role,
+      timestamp: Date.now()
+    });
+
+    // Обновляем счетчик сообщений в сессии
+    await db.update(chatSessions)
+      .set({
+        messageCount: sql`${chatSessions.messageCount} + 1`
+      })
+      .where(eq(chatSessions.id, sessionId));
+
+    return messageId;
+  },
+
+  async getSessionMessages(sessionId, limit = 50) {
+    return db.select()
+      .from(chatMessages)
+      .where(eq(chatMessages.sessionId, sessionId))
+      .orderBy(desc(chatMessages.timestamp))
+      .limit(limit);
+  },
+
+  async getUserSessions(userId, limit = 20) {
+    return db.select()
+      .from(chatSessions)
+      .where(eq(chatSessions.userId, userId))
+      .orderBy(desc(chatSessions.startedAt))
+      .limit(limit);
+  },
+
+  async endSession(sessionId) {
+    await db.update(chatSessions)
+      .set({
+        endedAt: new Date()
+      })
+      .where(eq(chatSessions.id, sessionId));
+  }
+};
+```
+
+### 🎵 **Обработка аудио**
+
+#### **Сервис аудио звонков**
+
+```typescript
+// server/database.js - Audio Call Service
+const audioCallService = {
+  async createAudioCall(userId) {
+    const callId = `call_${createId()}`;
+
+    await db.insert(audioCalls).values({
+      id: callId,
+      userId,
+      startedAt: new Date(),
+      createdAt: new Date(),
+      duration: 0,
+      status: 'active'
+    });
+
+    return callId;
+  },
+
+  async endAudioCall(callId, duration) {
+    const call = await this.getAudioCallById(callId);
+    if (!call) return null;
+
+    await db.update(audioCalls)
+      .set({
+        endedAt: new Date(),
+        duration,
+        status: 'completed'
+      })
+      .where(eq(audioCalls.id, callId));
+
+    return this.getAudioCallById(callId);
+  },
+
+  async getAudioCallById(callId) {
+    const result = await db.select().from(audioCalls).where(eq(audioCalls.id, callId));
+    return result[0] || null;
+  },
+
+  async getUserAudioCalls(userId, limit = 10) {
+    return db.select()
+      .from(audioCalls)
+      .where(eq(audioCalls.userId, userId))
+      .orderBy(desc(audioCalls.startedAt))
+      .limit(limit);
+  }
+};
+```
+
+#### **Сервис транскрибации**
+
+```typescript
+// server/app.js - Audio Transcription
+app.post('/api/audio/transcriptions', upload.single('file'), async (req, res) => {
+  try {
+    const { file } = req;
+    if (!file) {
+      return res.status(400).json({ error: 'No audio file provided' });
+    }
+
+    // Проверка размера файла (макс 25MB для Whisper)
+    if (file.size > 25 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File too large (max 25MB)' });
+    }
+
+    // Поддерживаемые форматы
+    const allowedTypes = ['audio/wav', 'audio/mp3', 'audio/mpeg', 'audio/mp4', 'audio/webm'];
+    if (!allowedTypes.includes(file.mimetype)) {
+      return res.status(400).json({ error: 'Unsupported audio format' });
+    }
+
+    // Создание readable stream из буфера
+    const audioStream = Readable.from(file.buffer);
+
+    // Транскрибация через OpenAI
+    const transcription = await openai.audio.transcriptions.create({
+      file: audioStream,
+      model: 'whisper-1',
+      language: 'ru', // Основной язык - русский
+      response_format: 'json',
+      temperature: 0 // Детерминированные результаты
+    });
+
+    res.json({
+      text: transcription.text,
+      language: transcription.language || 'ru',
+      duration: null // Whisper не возвращает длительность
+    });
+
+  } catch (error) {
+    console.error('Transcription error:', error);
+    res.status(500).json({
+      error: 'Failed to transcribe audio',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+});
+```
+
+### 💰 **Интеграция платежей (YooKassa)**
+
+#### **Создание платежа**
+
+```typescript
+// server/app.js - Payment Creation
+app.post('/api/payments/create', async (req, res) => {
+  try {
+    const { amount, currency = 'RUB', description, userId, plan } = req.body;
+
+    // Валидация входных данных
+    if (!amount || !userId) {
+      return res.status(400).json({ error: 'Missing required fields' });
+    }
+
+    // Создание платежа в YooKassa
+    const payment = await yookassaClient.createPayment({
+      amount: {
+        value: amount.toString(),
+        currency
+      },
+      description,
+      capture: true,
+      confirmation: {
+        type: 'redirect',
+        return_url: `${process.env.FRONTEND_URL}/wallet?success=true`
+      },
+      metadata: {
+        userId,
+        plan,
+        createdAt: new Date().toISOString()
+      }
+    });
+
+    res.json({
+      paymentId: payment.id,
+      paymentUrl: payment.confirmation.confirmation_url,
+      status: payment.status,
+      amount: payment.amount
+    });
+
+  } catch (error) {
+    console.error('Payment creation error:', error);
+    res.status(500).json({ error: 'Failed to create payment' });
+  }
+});
+```
+
+#### **Обработка вебхуков**
+
+```typescript
+// server/app.js - Webhook Handler
+app.post('/api/payments/webhook', async (req, res) => {
+  try {
+    const event = req.body;
+
+    // Верификация подписи YooKassa
+    const isValidSignature = yookassaClient.verifyWebhookSignature(
+      req.headers,
+      JSON.stringify(event)
+    );
+
+    if (!isValidSignature) {
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
+
+    // Обработка события платежа
+    if (event.event === 'payment.succeeded') {
+      const { payment } = event.object;
+      const { userId, plan } = payment.metadata;
+
+      // Зачисление средств на кошелек
+      await walletService.credit(userId, payment.amount.value, `Пополнение: ${plan}`);
+
+      console.log(`Payment succeeded: ${payment.id} for user ${userId}`);
+    }
+
+    res.json({ received: true });
+
+  } catch (error) {
+    console.error('Webhook processing error:', error);
+    res.status(500).json({ error: 'Webhook processing failed' });
+  }
+});
+```
+
+### 📊 **API эндпоинты**
+
+#### **Полная структура API**
+
+```typescript
+// server/app.js - API Routes Overview
+
+// АУТЕНТИФИКАЦИЯ
+POST   /api/auth/register          // Регистрация
+POST   /api/auth/login             // Вход
+POST   /api/auth/logout            // Выход
+GET    /api/auth/session           // Текущая сессия
+GET    /api/auth/sessions          // Все сессии пользователя
+
+// ПОЛЬЗОВАТЕЛИ
+POST   /api/users                  // Создание пользователя
+GET    /api/users/by-email         // Поиск по email
+GET    /api/users/:userId          // Получение пользователя
+PUT    /api/users/:userId          // Обновление пользователя
+
+// ЧАТ
+POST   /api/chat/sessions          // Создание сессии чата
+PUT    /api/chat/sessions/:id/end  // Завершение сессии
+POST   /api/chat/messages          // Отправка сообщения
+GET    /api/chat/sessions/:id/messages // Получение сообщений
+GET    /api/users/:userId/chat-sessions // Сессии пользователя
+
+// ГОЛОСОВЫЕ ЗВОНКИ
+POST   /api/audio-calls            // Создание звонка
+PUT    /api/audio-calls/:id/end    // Завершение звонка
+GET    /api/users/:userId/audio-calls // Звонки пользователя
+
+// АУДИО СЕРВИСЫ
+POST   /api/audio/transcriptions   // Распознавание речи
+POST   /api/audio/speech           // Синтез речи
+
+// МЕДИТАЦИИ
+POST   /api/meditations            // Запись медитации
+GET    /api/users/:userId/meditations // Медитации пользователя
+GET    /api/users/:userId/meditations/stats // Статистика
+
+// ЦИТАТЫ
+GET    /api/quotes                 // Получение цитат
+POST   /api/quotes/:id/view        // Просмотр цитаты
+POST   /api/quotes/:id/toggle-like // Лайк цитаты
+GET    /api/users/:userId/quotes/liked // Понравившиеся цитаты
+
+// КОШЕЛЕК И ПЛАТЕЖИ
+GET    /api/wallet                 // Баланс кошелька
+POST   /api/wallet/topup            // Пополнение
+POST   /api/wallet/debit            // Списание
+POST   /api/payments/create         // Создание платежа
+POST   /api/payments/webhook        // Вебхук YooKassa
+
+// ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ
+GET    /api/user-profiles/:userId   // Получение профиля
+PUT    /api/user-profiles/:userId   // Обновление профиля
+POST   /api/user-profiles/:userId/increment-session // +1 сессия
+PUT    /api/user-profiles/:userId/emotional-state // Эмоциональное состояние
+
+// ПАМЯТЬ И ИСТОРИЯ
+GET    /api/memory/:userId/:type    // Получение памяти
+POST   /api/memory/:userId/:type/append // Добавление в память
+DELETE /api/memory/:userId/:type    // Очистка памяти
+
+// СТАТИСТИКА
+GET    /api/users/:userId/stats     // Статистика пользователя
+
+// ДОСТУП
+GET    /api/users/:userId/audio-access     // Проверка доступа к аудио
+GET    /api/users/:userId/meditation-access // Проверка доступа к медитациям
+
+// СЕРВИСНЫЕ
+GET    /health                     // Health check
+GET    /api/models                 // Доступные модели OpenAI
+POST   /api/test-transcription      // Тест транскрибации
+```
+
 ---
 
 **Zen Mind Mate** - это не просто приложение, а полноценная экосистема психологической поддержки, построенная на принципах эмпатии, доступности и технологического совершенства.
