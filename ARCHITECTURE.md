@@ -38,13 +38,26 @@ Zen Mind Mate - это веб-приложение, предоставляюще
 ### 🏗️ **Архитектурные принципы монорепо:**
 
 ```
-zen-mind-mate/                          # Корень монорепо
-├── 📁 apps/                           # Приложения (deployable units)
-│   ├── 📱 web/                        # React Frontend (SPA)
-│   └── 🔧 api/                        # Express Backend (API)
+zen-mind-mate/                          # Корень проекта
+├── 📁 src/                            # Frontend (React + TypeScript)
+│   ├── 📱 pages/                      # Страницы приложения
+│   ├── 🧩 components/                 # Переиспользуемые компоненты
+│   ├── 🎣 hooks/                      # Пользовательские хуки
+│   ├── 🔧 services/                   # Сервисы API (единственная точка доступа)
+│   ├── 🎭 contexts/                   # React контексты
+│   └── 🎨 styles/                     # Стилизация
+│
+├── 📁 server/                         # Backend (Express)
+│   ├── 🚀 app.js                      # Главный сервер
+│   ├── 💾 database.js                 # Бизнес-логика
+│   ├── 📝 logger.js                   # Логирование
+│   └── 🧠 services/                   # Внешние интеграции
+│
+├── 📦 shared/                         # Общие типы и контракты
+│   └── 🔗 contracts/                  # DTO и Entity определения
+│       └── 📋 index.ts                # Все общие типы (без зависимостей)
 │
 ├── 📦 packages/                       # Переиспользуемые пакеты
-│   ├── 🔗 shared/                     # Общие типы, DTO, валидации
 │   └── 🗃️ database/                   # БД схема и миграции
 │
 ├── 🛠️ tools/                          # Инструменты разработки
@@ -74,6 +87,281 @@ zen-mind-mate/                          # Корень монорепо
 - **📈 Масштабируемость** - легкое добавление новых apps/packages
 - **⚡ Быстрая разработка** - hot reload для всех apps
 - **🔒 Type safety** - разделяемые типы между frontend/backend
+
+## 🔗 Правила импортов и границы слоев
+
+### 📏 **Строгие правила импортов (для поддерживаемости):**
+
+#### **Frontend (src/) может импортировать:**
+```typescript
+✅ src/*           // Собственные модули
+✅ shared/*        // Общие типы и контракты
+❌ server/*        // ЗАПРЕЩЕНО: прямой импорт backend
+❌ node_modules с server зависимостями
+```
+
+#### **Backend (server/) может импортировать:**
+```typescript
+✅ server/*        // Собственные модули
+✅ shared/*        // Общие типы и контракты
+❌ src/*           // ЗАПРЕЩЕНО: прямой импорт frontend
+```
+
+#### **Shared (shared/) НЕ импортирует ничего:**
+```typescript
+✅ Только стандартная библиотека TypeScript
+❌ src/*           // Никаких зависимостей от React
+❌ server/*        // Никаких зависимостей от Express
+❌ node_modules    // Только встроенные типы
+```
+
+### 🔍 **Быстрая проверка границ (джун сможет):**
+```bash
+# Найти запрещенные импорты
+find . -name "*.ts" -o -name "*.tsx" | xargs grep -n "from \"\.\./server" || echo "✅ Серверные импорты в src/ не найдены"
+find . -name "*.ts" -o -name "*.js" | xargs grep -n "from \"\.\./src" || echo "✅ Фронтенд импорты в server/ не найдены"
+```
+
+### 🎯 **Преимущества строгих границ:**
+- **Быстрая ориентация** - джун сразу понимает где что лежит
+- **Независимые изменения** - frontend и backend можно менять отдельно
+- **Четкие контракты** - shared содержит единую правду по типам
+- **Легкое тестирование** - каждый слой тестируется независимо
+- **Масштабируемость** - можно добавить mobile app или новый backend
+
+## 📦 Shared Contracts - единая правда по типам
+
+### 🎯 **Назначение shared/contracts/:**
+```
+shared/contracts/index.ts содержит:
+├── 📋 Entity типы     # Как хранится в БД
+├── 🔄 DTO типы        # Что передается по API
+├── ✅ Схемы валидации # Joi schemas для runtime
+└── 📊 Константы       # Общие для всех слоев
+```
+
+### 📋 **Минимальный набор сущностей:**
+
+#### **Базовые Entity (из ER-диаграммы):**
+- `User` - пользователь системы
+- `Wallet` - кошелек пользователя
+- `WalletTransaction` - транзакции кошелька
+- `ChatSession` - сессия чата
+- `ChatMessage` - сообщения чата
+- `AudioCall` - аудио звонки
+- `MeditationSession` - сессии медитаций
+- `Quote` & `QuoteView` - цитаты и просмотры
+- `UserStats` - статистика пользователя
+- `Subscription` - подписки
+
+#### **API DTOs (запросы/ответы):**
+```typescript
+// Аутентификация
+LoginRequest, RegisterRequest, AuthResponse
+
+// Чат
+CreateChatSessionRequest, SendMessageRequest, ChatMessageResponse
+
+// Кошелек
+WalletInfo, TopupRequest, DebitRequest, DebitResponse
+
+// Аудио
+CreateAudioCallRequest, AudioCallResponse, TranscriptionResponse
+
+// Платежи
+CreatePaymentRequest, PaymentResponse
+
+// Профиль
+UserProfile, UpdateProfileRequest
+```
+
+### 🔄 **Принцип Entity vs DTO:**
+```typescript
+// Entity = как хранится в БД (полные данные)
+interface User {
+  id: string;
+  name: string;
+  email: string;
+  passwordHash?: string;  // Только на backend
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// DTO = что передается по API (безопасные данные)
+interface AuthResponse {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    // Без passwordHash, createdAt, updatedAt
+  };
+  sessionId: string;
+}
+```
+
+### ✅ **Где использовать shared contracts:**
+
+#### **Frontend (src/):**
+```typescript
+import { User, ChatMessageResponse, WalletInfo } from '../../shared/contracts';
+
+// Типизация API ответов
+const wallet: WalletInfo = await api.getWallet(userId);
+
+// Типизация компонентов
+interface ChatProps {
+  messages: ChatMessageResponse[];
+  onSend: (content: string) => void;
+}
+```
+
+#### **Backend (server/):**
+```typescript
+import { User, ChatMessage, DebitRequest } from '../shared/contracts';
+
+// Типизация бизнес-логики
+function createChatMessage(data: SendMessageRequest): ChatMessage {
+  return {
+    id: generateId(),
+    sessionId: data.sessionId,
+    userId: data.userId,
+    content: data.content,
+    role: data.role,
+    timestamp: new Date()
+  };
+}
+
+// Валидация входных данных
+const { error } = debitWalletSchema.validate(req.body);
+if (error) return res.status(400).json({ error: error.message });
+```
+
+## 🔧 API Layer - единственная точка доступа
+
+### 🎯 **src/services/api.ts - официальный шлюз frontend к backend**
+
+#### **Принцип единственной точки доступа:**
+```typescript
+// ✅ ПРАВИЛЬНО: Все через api.ts
+import { chatApi, walletApi, audioApi } from '../services/api';
+
+// В компонентах
+const messages = await chatApi.getMessages(sessionId);
+const wallet = await walletApi.getWallet(userId);
+const transcription = await audioApi.transcribeAudio(blob);
+
+// ❌ ЗАПРЕЩЕНО: Прямые fetch() в компонентах
+const response = await fetch('/api/chat/messages', {
+  method: 'POST',
+  body: JSON.stringify(data)
+});
+```
+
+#### **Организация сервисов в api.ts:**
+```typescript
+// src/services/api.ts
+export const chatApi = {
+  createSession: (userId: string, title?: string) =>
+    apiCall('/chat/sessions', { method: 'POST', body: { userId, title } }),
+
+  sendMessage: (sessionId: string, userId: string, content: string) =>
+    apiCall('/chat/messages', { method: 'POST', body: { sessionId, userId, content, role: 'user' } }),
+
+  getMessages: (sessionId: string, limit = 50) =>
+    apiCall(`/chat/sessions/${sessionId}/messages?limit=${limit}`)
+};
+
+export const walletApi = {
+  getWallet: (userId: string) =>
+    apiCall(`/wallet?userId=${userId}`),
+
+  topUp: (userId: string, amount: number, meta?: any) =>
+    apiCall('/wallet/topup', { method: 'POST', body: { userId, amount, meta } }),
+
+  debit: (userId: string, amount: number, reason: string, idempotencyKey: string) =>
+    apiCall('/wallet/debit', { method: 'POST', body: { userId, amount, reason, idempotencyKey } })
+};
+
+export const audioApi = {
+  createCall: (userId: string) =>
+    apiCall('/audio-calls', { method: 'POST', body: { userId } }),
+
+  endCall: (callId: string, duration: number) =>
+    apiCall(`/audio-calls/${callId}/end`, { method: 'PUT', body: { duration } }),
+
+  transcribe: (audioBlob: Blob) => {
+    const formData = new FormData();
+    formData.append('file', audioBlob);
+    return apiCall('/audio/transcriptions', { method: 'POST', body: formData });
+  },
+
+  generateSpeech: (text: string, voice = 'alloy') =>
+    apiCall('/audio/speech', { method: 'POST', body: { text, voice } })
+};
+
+export const authApi = {
+  login: (email: string, password: string) =>
+    apiCall('/auth/login', { method: 'POST', body: { email, password } }),
+
+  register: (email: string, password: string, name: string) =>
+    apiCall('/auth/register', { method: 'POST', body: { email, password, name } }),
+
+  logout: () => apiCall('/auth/logout', { method: 'POST' }),
+
+  getSession: () => apiCall('/auth/session')
+};
+```
+
+#### **Типизация API ответов:**
+```typescript
+// Использование shared contracts для типизации
+import {
+  ChatMessageResponse,
+  WalletInfo,
+  AudioCallResponse,
+  AuthResponse
+} from '../../shared/contracts';
+
+// Типизированные ответы
+const messages: ChatMessageResponse[] = await chatApi.getMessages(sessionId);
+const wallet: WalletInfo = await walletApi.getWallet(userId);
+const call: AudioCallResponse = await audioApi.createCall(userId);
+const auth: AuthResponse = await authApi.login(email, password);
+```
+
+#### **Error handling в api.ts:**
+```typescript
+// Централизованная обработка ошибок
+async function apiCall(endpoint: string, options: RequestInit = {}): Promise<any> {
+  try {
+    const response = await fetch(buildApiUrl(endpoint), {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+      },
+      credentials: 'include'
+    });
+
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({ message: 'Network error' }));
+      throw new Error(error.message || `HTTP ${response.status}`);
+    }
+
+    return response.json();
+  } catch (error) {
+    console.error(`API call failed: ${endpoint}`, error);
+    throw error;
+  }
+}
+```
+
+#### **Преимущества единственной точки доступа:**
+- **🎯 Единая ответственность** - один файл для всех API вызовов
+- **🔄 Переиспользование** - общие настройки (auth, error handling)
+- **📝 Логирование** - централизованный мониторинг API
+- **🧪 Тестируемость** - легко мокать API в тестах
+- **🔧 Поддерживаемость** - изменения в одном месте
 
 ## 📏 Организация кода по вертикальным слайсам
 
@@ -2042,6 +2330,97 @@ GET    /health                     // Health check
 GET    /api/models                 // Доступные модели OpenAI
 POST   /api/test-transcription      // Тест транскрибации
 ```
+
+---
+
+## 🚫 Запрет скрытых зависимостей
+
+### ⚠️ **Фронт не знает про внешние провайдеры**
+
+#### **Запрещено в src/:**
+```typescript
+// ❌ ЗАПРЕЩЕНО: Прямые вызовы OpenAI
+import OpenAI from 'openai';
+const client = new OpenAI({ apiKey: '...' });
+
+// ❌ ЗАПРЕЩЕНО: Прямые вызовы YooKassa
+import YooKassa from 'yookassa';
+const client = new YooKassa({ shopId: '...', secretKey: '...' });
+
+// ❌ ЗАПРЕЩЕНО: Прямые обращения к БД
+import { db } from '../server/database';
+const users = await db.select().from(usersTable);
+```
+
+#### **Разрешено только через API:**
+```typescript
+// ✅ ПРАВИЛЬНО: Все через backend API
+import { chatApi, audioApi } from '../services/api';
+
+// Фронт знает только о HTTP вызовах
+const response = await chatApi.sendMessage(sessionId, message, userId);
+const transcription = await audioApi.transcribeAudio(audioBlob);
+```
+
+#### **@deprecated пометка для legacy кода:**
+```typescript
+// src/services/openai.ts (если существует)
+/**
+ * @deprecated НЕ ИСПОЛЬЗОВАТЬ!
+ * Все AI вызовы должны идти через backend API.
+ * Этот файл будет удален после полного переноса.
+ */
+export const legacyOpenAIService = {
+  // ...
+};
+```
+
+### ✅ **Контрольный чек-лист готовности**
+
+#### **Шаг 1.1 - Структура папок:**
+- [ ] Папка `shared/contracts/` создана
+- [ ] Файл `shared/contracts/index.ts` содержит базовые Entity и DTO
+- [ ] Shared не импортирует React/Express зависимости
+
+#### **Шаг 1.2 - Shared контракты:**
+- [ ] Все базовые Entity определены (User, Wallet, ChatSession, etc.)
+- [ ] API DTOs созданы для ключевых эндпоинтов
+- [ ] Схемы валидации добавлены
+- [ ] Общие константы вынесены
+
+#### **Шаг 1.3 - Запрет скрытых зависимостей:**
+- [ ] Frontend не содержит прямых вызовов OpenAI/YooKassa
+- [ ] Все внешние API идут через backend
+- [ ] Legacy код помечен @deprecated
+
+#### **Шаг 1.4 - Правила импортов:**
+- [ ] Нет импортов `../server` в `src/`
+- [ ] Нет импортов `../src` в `server/`
+- [ ] Shared не импортирует ничего из src/server
+
+#### **Шаг 1.5 - Единая точка доступа:**
+- [ ] `src/services/api.ts` - единственный API клиент
+- [ ] Сервисы сгруппированы по доменам (chatApi, walletApi, etc.)
+- [ ] Все компоненты используют api.ts, не fetch()
+
+#### **Шаг 1.6 - Контрольный прогон:**
+- [ ] Проект собирается без ошибок
+- [ ] Авторизация работает
+- [ ] Чат сессия + отправка сообщения работает
+- [ ] Получение баланса кошелька работает
+- [ ] Shared контракты используются минимум в 1-2 местах
+
+---
+
+## 🎉 **Результат: Поддерживаемый код!**
+
+Теперь любой разработчик (включая джуна) сможет:
+- **Быстро найти код** - четкая структура папок
+- **Понять архитектуру** - строгие границы между слоями
+- **Безопасно добавлять фичи** - единые контракты и правила
+- **Избежать багов** - типизация и валидация на всех уровнях
+
+**Код готов к долгосрочной поддержке и масштабированию!** 🚀
 
 ---
 
