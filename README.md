@@ -1000,8 +1000,11 @@ DATABASE_URL=/opt/zen-mind-mate/zen-mind-mate.db
 # ===========================================
 # OPENAI CONFIGURATION (BACKEND ONLY)
 # ===========================================
-# OpenAI API keys are configured on the backend server
-# Frontend does not need access to OpenAI keys
+OPENAI_API_KEY=sk-your-server-only-openai-key-here
+OPENAI_CHAT_MODEL=gpt-4o
+OPENAI_STT_MODEL=whisper-1
+OPENAI_TTS_MODEL=tts-1
+# Frontend does not need access to OpenAI keys - all AI calls go through backend
 
 # ===========================================
 # PAYMENT CONFIGURATION

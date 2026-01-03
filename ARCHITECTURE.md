@@ -1619,43 +1619,101 @@ export const aiService = {
 };
 ```
 
-**Backend - защищенный AI слой:**
+**Backend - защищенный AI слой (Шаг 2 - ЗАВЕРШЕН):**
 ```typescript
-// apps/api/src/services/openai.ts - ЕДИНСТВЕННОЕ МЕСТО OPENAI
+// server/services/openaiClient.js - ЕДИНСТВЕННЫЙ OpenAI клиент в проекте
 import OpenAI from 'openai';
 
 class OpenAIService {
   constructor() {
     this.client = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY, // 🔐 ЗАЩИЩЕНО НА СЕРВЕРЕ
+      apiKey: process.env.OPENAI_API_KEY, // 🔐 ТОЛЬКО НА СЕРВЕРЕ
+      maxRetries: 3,
+      timeout: 30000
     });
   }
 
-  // Контролируемый чат
-  async createChatCompletion(params) {
-    // Rate limiting, logging, validation
-    return this.client.chat.completions.create(params);
-  }
-
-  // Контролируемая транскрибация
-  async createTranscription(audioBuffer, options = {}) {
-    // File validation, size limits, logging
-    return this.client.audio.transcriptions.create({
-      file: audioBuffer,
-      model: 'whisper-1',
-      language: 'ru',
+  // Контролируемый чат с полным контекстом
+  async createChatCompletion(messages, options = {}) {
+    const params = {
+      model: process.env.OPENAI_CHAT_MODEL || 'gpt-4o',
+      messages,
+      max_tokens: 1000,
+      temperature: 0.7,
       ...options
-    });
+    };
+
+    const response = await this.client.chat.completions.create(params);
+    return response.choices[0]?.message?.content || '';
   }
 
-  // Контролируемый TTS
-  async createSpeech(params) {
-    // Text validation, voice limits, caching
+  // Контролируемая транскрибация с валидацией
+  async createTranscription(audioBuffer, options = {}) {
+    // Строгая валидация размера файла
+    if (audioBuffer.length > 25 * 1024 * 1024) { // 25MB
+      throw new Error('Audio file too large (max 25MB)');
+    }
+
+    const params = {
+      file: audioBuffer,
+      model: process.env.OPENAI_STT_MODEL || 'whisper-1',
+      language: 'ru',
+      response_format: 'json',
+      ...options
+    };
+
+    return this.client.audio.transcriptions.create(params);
+  }
+
+  // Контролируемый TTS с лимитами
+  async createSpeech(text, options = {}) {
+    // Валидация текста
+    if (!text || text.length > 4000) {
+      throw new Error('Text too long (max 4000 characters)');
+    }
+
+    const params = {
+      model: process.env.OPENAI_TTS_MODEL || 'tts-1',
+      input: text,
+      voice: options.voice || 'alloy',
+      response_format: 'mp3',
+      speed: options.speed || 1.0
+    };
+
     return this.client.audio.speech.create(params);
+  }
+
+  // Список доступных моделей
+  async listModels() {
+    const models = await this.client.models.list();
+    return models.data
+      .filter(model => model.id.includes('gpt') || model.id.includes('whisper') || model.id.includes('tts'))
+      .map(model => ({ id: model.id, owned_by: model.owned_by }));
   }
 }
 
+// Singleton - единственный экземпляр в приложении
 export const openaiService = new OpenAIService();
+
+// Системный промпт для психолога Марка (перемещен с фронта на backend)
+export const PSYCHOLOGIST_SYSTEM_PROMPT = `Ты - Марк, профессиональный психолог с 15-летним опытом работы.
+Твоя специализация - когнитивно-поведенческая терапия и методы Михаила Лабковского.
+
+ОСНОВНЫЕ ПРИНЦИПЫ:
+1. Эмпатия и поддержка - всегда на стороне клиента
+2. Конкретные вопросы вместо общих советов
+3. Фокус на чувствах и мыслях здесь и сейчас
+4. Избегай диагностики - ты не ставишь диагнозы
+5. Предлагай инструменты самопомощи
+
+СТИЛЬ ОБЩЕНИЯ:
+- Теплый и заботливый тон
+- Используй имя собеседника
+- Задавай уточняющие вопросы
+- Предлагай практические упражнения
+- Подводи к самостоятельным выводам
+
+НАЧНИ С ПРИВЕТСТВИЯ И ПРЕДЛОЖИ РАССКАЗАТЬ, ЧТО БЕСПОКОИТ.`;
 ```
 
 ##### **🛡️ Архитектурные гарантии безопасности:**
@@ -1688,6 +1746,270 @@ export const openaiService = new OpenAIService();
 - Encrypted communication
 - GDPR compliance
 - SOC 2 compliance ready
+
+## 🔧 Реализация AI API ручек (Шаг 2.3)
+
+### **2.3.1. Чат: POST /api/chat/messages**
+
+#### **Реализация обработчика:**
+```typescript
+// server/app.js - Чат с ИИ через backend
+app.post('/api/chat/messages', async (req, res) => {
+  try {
+    const { sessionId, userId, content, role } = req.body;
+
+    // Валидация входных данных
+    if (!sessionId || !userId || !content || role !== 'user') {
+      return res.status(400).json({
+        error: 'Missing required fields: sessionId, userId, content, role=user'
+      });
+    }
+
+    if (content.length > 2000) {
+      return res.status(400).json({
+        error: 'Message too long (max 2000 characters)'
+      });
+    }
+
+    // Сохраняем пользовательское сообщение
+    const userMessageId = await chatService.addMessage(sessionId, userId, content, 'user');
+
+    // Получаем контекст для ИИ
+    const userProfile = await userProfileService.getUserProfile(userId);
+    const recentMessages = await chatService.getSessionMessages(sessionId, 10);
+    const memory = await memoryService.getMemory(userId, 'voice');
+
+    // Строим промпт для ИИ
+    const systemPrompt = buildPsychologistPrompt(userProfile, memory);
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      ...recentMessages.slice(-9).map(msg => ({
+        role: msg.role,
+        content: msg.content
+      }))
+    ];
+
+    // Вызываем OpenAI
+    const aiResponse = await openaiService.createChatCompletion(messages);
+
+    // Сохраняем ответ ИИ
+    const aiMessageId = await chatService.addMessage(sessionId, userId, aiResponse, 'assistant');
+
+    // Обновляем статистику
+    await userStatsService.incrementChatMessages(userId);
+
+    res.json({
+      messageId: aiMessageId,
+      sessionId,
+      content: aiResponse,
+      role: 'assistant',
+      timestamp: Date.now()
+    });
+
+  } catch (error) {
+    console.error('Chat API error:', error);
+    res.status(500).json({
+      error: 'Failed to process chat message',
+      code: 'CHAT_PROCESSING_ERROR'
+    });
+  }
+});
+```
+
+#### **Rate limiting для чата:**
+```typescript
+const chatRateLimit = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10, // 10 messages per minute
+  message: {
+    error: 'Too many messages. Please wait.',
+    code: 'RATE_LIMIT_EXCEEDED'
+  }
+});
+
+app.post('/api/chat/messages', chatRateLimit, chatHandler);
+```
+
+### **2.3.2. STT: POST /api/audio/transcriptions**
+
+#### **Реализация с multer:**
+```typescript
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ['audio/wav', 'audio/mp3', 'audio/mpeg', 'audio/mp4', 'audio/webm'];
+    if (allowedTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid file type'));
+    }
+  }
+});
+
+app.post('/api/audio/transcriptions', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No audio file provided' });
+    }
+
+    const transcription = await openaiService.createTranscription(
+      new File([req.file.buffer], req.file.originalname, { type: req.file.mimetype })
+    );
+
+    res.json({
+      text: transcription.text,
+      language: transcription.language || 'ru'
+    });
+
+  } catch (error) {
+    console.error('Transcription error:', error);
+    res.status(500).json({ error: 'Failed to transcribe audio' });
+  }
+});
+```
+
+### **2.3.3. TTS: POST /api/audio/speech**
+
+```typescript
+app.post('/api/audio/speech', async (req, res) => {
+  try {
+    const { text, voice = 'alloy', speed = 1.0 } = req.body;
+
+    if (!text || text.length > 4000) {
+      return res.status(400).json({ error: 'Invalid text' });
+    }
+
+    const audioBuffer = await openaiService.createSpeech(text, { voice, speed });
+
+    res.set({
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': audioBuffer.length
+    });
+
+    res.send(Buffer.from(await audioBuffer.arrayBuffer()));
+
+  } catch (error) {
+    console.error('TTS error:', error);
+    res.status(500).json({ error: 'Failed to generate speech' });
+  }
+});
+```
+
+## 🎨 Обновление фронта (Шаг 2.4)
+
+### **useLLM - переход на API:**
+```typescript
+export const useLLM = ({ callId, userId, onResponseGenerated }) => {
+  const processUserMessage = useCallback(async (userMessage: string) => {
+    try {
+      setIsProcessing(true);
+      addToConversation('user', userMessage);
+
+      // Отправка на backend через API
+      const response = await chatApi.sendMessage(callId, userMessage, userId);
+      addToConversation('assistant', response.content);
+
+      await onResponseGenerated?.(response.content);
+    } catch (error) {
+      onError?.('Ошибка обработки сообщения');
+    } finally {
+      setIsProcessing(false);
+    }
+  }, [callId, userId, onResponseGenerated]);
+
+  return { processUserMessage, isProcessing };
+};
+```
+
+### **useTTS - переход на API:**
+```typescript
+export const useTTS = () => {
+  const speak = useCallback(async (text: string) => {
+    try {
+      setIsSynthesizing(true);
+
+      // Запрос к backend API
+      const response = await audioApi.generateSpeech(text, 'alloy');
+      const audioUrl = URL.createObjectURL(response);
+      const audio = new Audio(audioUrl);
+
+      await audio.play();
+      updatePlayingState(true);
+
+      audio.onended = () => {
+        URL.revokeObjectURL(audioUrl);
+        updatePlayingState(false);
+      };
+
+    } catch (error) {
+      console.error('[TTS] Failed:', error);
+      updatePlayingState(false);
+    } finally {
+      setIsSynthesizing(false);
+    }
+  }, []);
+
+  return { speak, stop, isPlaying, isSynthesizing };
+};
+```
+
+## 🛡️ Защита AI ручек (Шаг 2.5)
+
+### **Rate Limiting:**
+```typescript
+const chatRateLimit = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10, // 10 messages per minute
+  message: { error: 'Too many messages', code: 'RATE_LIMIT_EXCEEDED' }
+});
+
+app.post('/api/chat/messages', chatRateLimit, chatHandler);
+app.post('/api/audio/transcriptions', rateLimit({ windowMs: 60000, max: 5 }), sttHandler);
+app.post('/api/audio/speech', rateLimit({ windowMs: 60000, max: 10 }), ttsHandler);
+```
+
+### **Валидация:**
+```typescript
+const chatSchema = Joi.object({
+  sessionId: Joi.string().required(),
+  userId: Joi.string().required(),
+  content: Joi.string().max(2000).required(),
+  role: Joi.string().valid('user').required()
+});
+
+const ttsSchema = Joi.object({
+  text: Joi.string().max(4000).required(),
+  voice: Joi.string().valid('alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'),
+  speed: Joi.number().min(0.25).max(4.0)
+});
+```
+
+## ✅ Контрольные проверки (Шаг 2.6)
+
+### **Чат проверка:**
+- Создать сессию → отправить сообщение → получить ответ от ИИ
+- Проверить в БД: 2 сообщения (user + assistant)
+
+### **STT проверка:**
+- Отправить аудио → получить текст
+- Нет запросов к api.openai.com в Network
+
+### **TTS проверка:**
+- Отправить текст → получить MP3 → воспроизвести
+
+---
+
+## 🎉 **Шаг 2 завершен: Backend-Only AI!**
+
+### ✅ **Результат:**
+- ❌ OpenAI клиент в браузере **УДАЛЕН**
+- ✅ Все AI через backend API
+- 🔐 API ключи **ТОЛЬКО** на сервере
+- 🛡️ Rate limiting и валидация
+- 📊 Полный аудит использования
+
+**OpenAI теперь полностью защищен!** 🚀🔒✨
 
 // Промпт для ИИ-психолога
 export function buildPsychologistPrompt(userProfile?: any): string {
