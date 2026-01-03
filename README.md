@@ -1095,17 +1095,31 @@ curl http://localhost:1033/api/health
 - **Authentication**: JWT-based
 - **Proxy**: HTTPS-proxy-agent для обхода ограничений
 
-## 📁 Структура проекта
+## 📁 Монорепо структура проекта
 
 ```
-├── src/
-│   ├── components/        # UI компоненты
-│   ├── pages/            # Страницы приложения
-│   ├── services/         # Сервисы (API, database)
-│   ├── db/              # База данных
-│   └── contexts/        # React контексты
-├── server/              # Прокси-сервер
-├── public/              # Статические файлы
-└── .env.example         # Пример конфигурации
+zen-mind-mate/
+├── 📁 apps/                          # Приложения
+│   ├── 📱 web/                       # React Frontend
+│   │   └── src/                      # Исходный код
+│   └── 🔧 api/                       # Express Backend
+│       └── src/                      # Исходный код
+│
+├── 📦 packages/                      # Переиспользуемые пакеты
+│   ├── 🔗 shared/                    # Общие типы и валидации
+│   └── 🗃️ database/                  # База данных
+│
+├── 🛠️ tools/                         # Инструменты
+│   ├── 🐳 docker/                    # Docker конфигурации
+│   └── 📋 scripts/                   # Скрипты развертывания
+│
+├── 📚 docs/                          # Документация
+│   ├── 📋 ARCHITECTURE.md           # Архитектура проекта
+│   ├── 🚀 DEPLOY.md                 # Развертывание
+│   └── 🔌 API.md                    # API документация
+│
+├── 📦 package.json                   # Root конфигурация
+├── 🐳 docker-compose.yml            # Разработка с Docker
+└── 📋 nx.json                       # Nx workspace
 ```
 

@@ -33,80 +33,247 @@ Zen Mind Mate - это веб-приложение, предоставляюще
 - **Event-Driven**: Реактивные обновления состояния
 - **Progressive Enhancement**: Graceful degradation
 
-## 📁 Детальная структура проекта
+## 📁 Монорепо структура для долгосрочной поддержки
 
-### 🎨 Frontend Architecture (React + TypeScript)
-
-```
-src/
-├── 📱 pages/                          # Страницы приложения
-│   ├── Index.tsx                     # Главная страница
-│   ├── Auth.tsx                      # Авторизация/Регистрация
-│   ├── Chat.tsx                      # Текстовый чат с ИИ
-│   ├── AudioCall.tsx                 # Голосовые сессии
-│   ├── Meditations.tsx               # Галерея медитаций
-│   ├── Quotes.tsx                    # Цитаты и аффирмации
-│   ├── Profile.tsx                   # Личный кабинет
-│   └── Subscription.tsx              # Пополнение кошелька
-│
-├── 🧩 components/                     # Переиспользуемые компоненты
-│   ├── Navigation.tsx                # Навигационная панель
-│   └── ui/                           # Базовые UI компоненты
-│       ├── button.tsx
-│       ├── card.tsx
-│       ├── input.tsx
-│       └── ...
-│
-├── 🎣 hooks/                         # Пользовательские хуки
-│   ├── useTTS.ts                     # Синтез речи
-│   ├── useTranscription.ts           # Распознавание речи
-│   ├── useLLM.ts                     # Работа с ИИ
-│   ├── useVAD.ts                     # Обнаружение голоса
-│   ├── useAudioCapture.ts            # Захват аудио
-│   ├── useBrowserSTT.ts              # Браузерное STT
-│   └── useOpenAISTT.ts               # OpenAI STT
-│
-├── 🔧 services/                      # Сервисы API
-│   ├── api.ts                        # Основной API клиент
-│   ├── openai.ts                     # OpenAI интеграция
-│   └── payment.ts                    # Платежные сервисы
-│
-├── 📊 db/                           # Конфигурация БД
-│   ├── schema.ts                     # Drizzle schema
-│   └── migrations.ts                 # Миграции
-│
-├── 🎭 contexts/                      # React контексты
-│   └── AuthContext.tsx               # Контекст аутентификации
-│
-└── 🎨 styles/                        # Стилизация
-    ├── index.css                     # Глобальные стили
-    └── components/                   # Компонентные стили
-```
-
-### ⚙️ Backend Architecture (Node.js + Express)
+### 🏗️ **Архитектурные принципы монорепо:**
 
 ```
-server/
+zen-mind-mate/                          # Корень монорепо
+├── 📁 apps/                           # Приложения (deployable units)
+│   ├── 📱 web/                        # React Frontend (SPA)
+│   └── 🔧 api/                        # Express Backend (API)
+│
+├── 📦 packages/                       # Переиспользуемые пакеты
+│   ├── 🔗 shared/                     # Общие типы, DTO, валидации
+│   └── 🗃️ database/                   # БД схема и миграции
+│
+├── 🛠️ tools/                          # Инструменты разработки
+│   ├── 🐳 docker/                     # Docker конфигурации
+│   ├── 📋 scripts/                    # Скрипты развертывания
+│   └── 🧪 e2e/                        # E2E тесты
+│
+├── 📚 docs/                           # Документация
+│   ├── 📋 ARCHITECTURE.md            # Эта архитектура
+│   ├── 🚀 DEPLOY.md                  # Инструкции развертывания
+│   └── 🔌 API.md                     # API документация
+│
+├── 📦 package.json                    # Root конфигурация монорепо
+├── 🐳 docker-compose.yml             # Разработка с Docker
+├── 🧪 turbo.json                     # Turbo монрепо конфиг
+├── 📋 nx.json                        # Nx workspace конфиг
+├── 🧹 nx.json                        # ESLint конфигурация
+└── 🎨 prettier.config.js             # Prettier конфигурация
+```
+
+### 🎯 **Преимущества монорепо:**
+
+- **📦 Вертикальные слайсы** - каждая фича живет в одном месте
+- **🔄 Code sharing** - общие компоненты без дублирования
+- **🚀 Независимый деплой** - apps могут деплоиться отдельно
+- **🧪 Монолитное тестирование** - интеграционные тесты
+- **📈 Масштабируемость** - легкое добавление новых apps/packages
+- **⚡ Быстрая разработка** - hot reload для всех apps
+- **🔒 Type safety** - разделяемые типы между frontend/backend
+
+## 📏 Организация кода по вертикальным слайсам
+
+### 🎯 **Принцип вертикальных слайсов:**
+
+Каждая фича живет в своем "вертикальном слайсе" - от UI до базы данных:
+
+```
+features/
+├── 🔐 auth/                          # Аутентификация
+│   ├── web/                          # Frontend компоненты
+│   ├── api/                          # Backend endpoints
+│   └── shared/                       # Общие типы/валидации
+│
+├── 💬 chat/                          # Чат с ИИ
+│   ├── web/                          # UI чата
+│   ├── api/                          # API чата
+│   └── shared/                       # Типы сообщений
+│
+├── 📞 voice/                         # Голосовые функции
+│   ├── web/                          # UI звонков
+│   ├── api/                          # API аудио
+│   └── shared/                       # Типы аудио
+│
+└── 💰 payments/                      # Платежи
+    ├── web/                          # UI кошелька
+    ├── api/                          # API платежей
+    └── shared/                       # Типы платежей
+```
+
+### 🔧 **Единые импорты и алиасы путей**
+
+#### **TypeScript Path Mapping (tsconfig.json):**
+```json
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+      "@shared/*": ["../../packages/shared/src/*"],
+      "@database/*": ["../../packages/database/src/*"],
+      "@features/*": ["../../features/*"]
+    }
+  }
+}
+```
+
+#### **Vite Aliases (vite.config.ts):**
+```typescript
+import { defineConfig } from 'vite'
+import path from 'path'
+
+export default defineConfig({
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, './src'),
+      '@shared': path.resolve(__dirname, '../../packages/shared/src'),
+      '@database': path.resolve(__dirname, '../../packages/database/src'),
+      '@features': path.resolve(__dirname, '../../features')
+    }
+  }
+})
+```
+
+#### **Примеры импортов:**
+
+```typescript
+// ✅ Правильные импорты
+import { User } from '@shared/types/user'
+import { validatePayment } from '@shared/validations/payment'
+import { ChatService } from '@features/chat/api/chat-service'
+import { useAuth } from '@features/auth/web/hooks/use-auth'
+
+// ❌ Неправильные импорты (запрещены)
+import { User } from '../../../../packages/shared/src/types/user'
+import { ChatService } from '../../features/chat/api/chat-service'
+```
+
+## 📱 Frontend Architecture (React SPA)
+
+```
+apps/web/
+├── 📄 index.html                      # Точка входа
+├── 🔧 vite.config.ts                  # Конфигурация сборки
+├── 📦 package.json                    # Зависимости
+└── 📁 src/
+    ├── 📱 pages/                      # Страницы приложения
+    │   ├── Index.tsx                 # Главная страница
+    │   ├── Auth.tsx                  # Авторизация/Регистрация
+    │   ├── Chat.tsx                  # Текстовый чат с ИИ
+    │   ├── AudioCall.tsx             # Голосовые сессии
+    │   ├── Meditations.tsx           # Галерея медитаций
+    │   ├── Quotes.tsx                # Цитаты и аффирмации
+    │   ├── Profile.tsx               # Личный кабинет
+    │   └── Subscription.tsx          # Пополнение кошелька
+    │
+    ├── 🧩 components/                 # Переиспользуемые компоненты
+    │   ├── Navigation.tsx            # Навигационная панель
+    │   └── ui/                       # Базовые UI компоненты
+    │       ├── button.tsx
+    │       ├── card.tsx
+    │       └── input.tsx
+    │
+    ├── 🎣 hooks/                     # Пользовательские хуки
+    │   ├── useTTS.ts                 # Синтез речи
+    │   ├── useTranscription.ts       # Распознавание речи
+    │   ├── useLLM.ts                 # Работа с ИИ
+    │   ├── useVAD.ts                 # Обнаружение голоса
+    │   ├── useAudioCapture.ts        # Захват аудио
+    │   ├── useBrowserSTT.ts          # Браузерное STT
+    │   └── useOpenAISTT.ts           # OpenAI STT
+    │
+    ├── 🔧 services/                  # Сервисы API
+    │   ├── api.ts                    # Основной API клиент
+    │   └── payment.ts                # Платежные сервисы
+    │
+    ├── 🎭 contexts/                  # React контексты
+    │   └── AuthContext.tsx           # Контекст аутентификации
+    │
+    └── 🎨 styles/                    # Стилизация
+        ├── index.css                 # Глобальные стили
+        └── components/               # Компонентные стили
+```
+
+### 🔧 Backend Architecture (Express API)
+
+```
+apps/api/
 ├── 🚀 app.js                         # Главный Express сервер
-│   ├── 🔐 Authentication             # JWT + Sessions
-│   ├── 🛡️  Authorization             # Role-based access
-│   ├── 📊 API Routes                 # RESTful endpoints
-│   ├── 🧠 AI Integration             # OpenAI proxy
-│   └── 💰 Payment Processing         # YooKassa webhooks
+│   ├── 🔐 middleware/auth.js         # Аутентификация
+│   ├── 🛡️  middleware/validation.js  # Валидация
+│   ├── 📊 routes/                    # API маршруты
+│   │   ├── auth.js                   # Аутентификация
+│   │   ├── chat.js                   # Чат endpoints
+│   │   ├── audio.js                  # Аудио endpoints
+│   │   └── payments.js               # Платежи
+│   ├── 🧠 services/                  # Бизнес-логика
+│   │   ├── openai.js                 # OpenAI интеграция
+│   │   ├── payments.js               # YooKassa интеграция
+│   │   └── users.js                  # Управление пользователями
+│   └── 📝 logger.js                  # Централизованное логирование
 │
-├── 💾 database.js                    # Бизнес-логика + Drizzle ORM
-│   ├── 👥 User Management           # CRUD операции
-│   ├── 💬 Chat Sessions             # Управление диалогами
-│   ├── 📞 Audio Calls               # Голосовые сессии
-│   ├── 🧘 Meditation Tracking       # Статистика медитаций
-│   ├── 💭 Quote Management          # Управление цитатами
-│   ├── 💰 Wallet System             # Кошелек и транзакции
-│   └── 📈 Analytics                 # Статистика пользователей
+├── 💾 database.js                    # Drizzle ORM конфигурация
+├── 📦 package.json                   # Зависимости
+├── 🐳 Dockerfile                     # Docker образ
+└── ⚙️ ecosystem.config.js            # PM2 конфигурация
+```
+
+### 🔗 Shared Packages (Общие компоненты)
+
+```
+packages/shared/
+├── 📋 package.json                   # Пакетная конфигурация
+├── 📊 types/                         # TypeScript типы
+│   ├── user.ts                       # Типы пользователей
+│   ├── chat.ts                       # Типы чата
+│   ├── audio.ts                      # Типы аудио
+│   └── payment.ts                    # Типы платежей
 │
-└── 📝 logger.js                      # Централизованное логирование
-    ├── 📊 Winston Logger            # Структурированные логи
-    ├── 🔍 Request Tracing           # Отслеживание запросов
-    └── 📋 Error Monitoring          # Мониторинг ошибок
+├── ✅ validations/                   # Joi схемы валидации
+│   ├── user.schema.js               # Валидация пользователей
+│   ├── chat.schema.js               # Валидация чата
+│   └── payment.schema.js            # Валидация платежей
+│
+├── 🔗 constants/                     # Константы
+│   ├── api-endpoints.ts             # API эндпоинты
+│   ├── error-codes.ts               # Коды ошибок
+│   └── limits.ts                    # Лимиты и ограничения
+│
+└── 🧰 utils/                         # Общие утилиты
+    ├── date.ts                       # Работа с датами
+    ├── crypto.ts                     # Криптография
+    └── validation.ts                 # Валидационные хелперы
+```
+
+### 🗃️ Database Package (База данных)
+
+```
+packages/database/
+├── 📋 package.json                   # Конфигурация пакета
+├── 📊 schema.ts                      # Drizzle ORM схема
+│   ├── tables/                       # Определения таблиц
+│   │   ├── users.ts                  # Таблица пользователей
+│   │   ├── chat-sessions.ts          # Чат сессии
+│   │   ├── audio-calls.ts            # Аудио звонки
+│   │   └── wallet.ts                 # Кошелек
+│   └── index.ts                      # Экспорт всей схемы
+│
+├── 🔄 migrations/                    # Миграции БД
+│   ├── 001_initial.ts               # Начальная схема
+│   ├── 002_wallet_system.ts         # Система кошелька
+│   └── 003_payment_idempotency.ts   # Идемпотентность платежей
+│
+├── 🧩 seeders/                       # Начальные данные
+│   ├── quotes.ts                     # Цитаты
+│   └── meditations.ts               # Медитации
+│
+└── 🧰 utils/                         # DB утилиты
+    ├── connection.ts                 # Подключение к БД
+    └── helpers.ts                    # Вспомогательные функции
 ```
 
 ## 🗄️ ER-диаграмма базы данных
@@ -295,6 +462,215 @@ erDiagram
 - Удаление пользователя → удаление всех связанных данных
 - Удаление сессии → удаление всех сообщений
 - Удаление цитаты → удаление всех просмотров
+
+## ⚙️ Конфигурация монорепо
+
+### 📦 **Root package.json:**
+
+```json
+{
+  "name": "zen-mind-mate",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "tools/*"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "clean": "turbo run clean",
+    "graph": "nx graph"
+  },
+  "devDependencies": {
+    "@nx/workspace": "^16.0.0",
+    "turbo": "^1.10.0",
+    "prettier": "^3.0.0",
+    "eslint": "^8.0.0"
+  }
+}
+```
+
+### 🧪 **Turbo конфигурация (turbo.json):**
+
+```json
+{
+  "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": ["**/.env.*local"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "test": {
+      "dependsOn": ["build"],
+      "inputs": ["src/**/*.tsx", "src/**/*.ts", "test/**/*.ts", "test/**/*.tsx"]
+    },
+    "lint": {
+      "dependsOn": ["^build"]
+    },
+    "clean": {}
+  }
+}
+```
+
+### 📋 **Nx конфигурация (nx.json):**
+
+```json
+{
+  "namedInputs": {
+    "default": ["{projectRoot}/**/*", "sharedGlobals"],
+    "production": [
+      "default",
+      "!{projectRoot}/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)",
+      "!{projectRoot}/tsconfig.spec.json",
+      "!{projectRoot}/jest.config.[jt]s",
+      "!{projectRoot}/.eslintrc.json"
+    ],
+    "sharedGlobals": []
+  },
+  "targetDefaults": {
+    "build": {
+      "dependsOn": ["^build"],
+      "inputs": ["production", "^production"],
+      "cache": true
+    },
+    "test": {
+      "inputs": ["default", "^production", "{workspaceRoot}/jest.preset.js"],
+      "cache": true
+    }
+  },
+  "plugins": [
+    {
+      "plugin": "@nx/vite/plugin",
+      "options": {
+        "buildTargetName": "build",
+        "serveTargetName": "serve",
+        "testTargetName": "test",
+        "lintTargetName": "lint"
+      }
+    }
+  ]
+}
+```
+
+### 🐳 **Docker Compose для разработки:**
+
+```yaml
+version: '3.8'
+
+services:
+  # База данных
+  db:
+    image: sqlite3:latest
+    volumes:
+      - ./data:/data
+    ports:
+      - "3306:3306"
+
+  # Backend API
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=development
+      - DATABASE_URL=file:/data/app.db
+    depends_on:
+      - db
+    volumes:
+      - ./apps/api:/app
+      - /app/node_modules
+
+  # Frontend
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+    depends_on:
+      - api
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+
+  # PgAdmin (для отладки БД)
+  pgadmin:
+    image: dpage/pgadmin4
+    ports:
+      - "5050:80"
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@zenmindmate.com
+      - PGADMIN_DEFAULT_PASSWORD=admin
+```
+
+## 🛠️ Инструменты разработки
+
+### 🚀 **Скрипты разработки:**
+
+```bash
+# Установка всех зависимостей
+npm install
+
+# Разработка (все apps одновременно)
+npm run dev
+
+# Сборка всех apps
+npm run build
+
+# Тестирование всех apps
+npm run test
+
+# Линтинг всех apps
+npm run lint
+
+# Очистка всех build artifacts
+npm run clean
+
+# Граф зависимостей
+npm run graph
+```
+
+### 🔧 **Индивидуальные команды:**
+
+```bash
+# Только frontend
+cd apps/web && npm run dev
+
+# Только backend
+cd apps/api && npm run dev
+
+# Только база данных
+cd packages/database && npm run migrate
+
+# Только общие пакеты
+cd packages/shared && npm run build
+```
+
+### 📦 **Публикация пакетов:**
+
+```bash
+# Сборка и публикация shared пакета
+cd packages/shared
+npm version patch
+npm publish
+
+# Сборка и публикация database пакета
+cd packages/database
+npm version patch
+npm publish
+```
 
 ## 🔄 Data Flow Architecture
 
