@@ -144,6 +144,10 @@ erDiagram
 
     SUBSCRIPTIONS }o--|| USERS : owned_by
 
+    %% Новые таблицы для идемпотентности платежей
+    PENDING_PAYMENTS }o--|| USERS : belongs_to
+    PROCESSED_WEBHOOK_EVENTS ||--o{ WALLET_TRANSACTIONS : tracks
+
     %% Детальная структура таблиц
     USERS {
         string id PK
@@ -239,7 +243,7 @@ erDiagram
         decimal amount
         string reason "voice_call|chat|topup"
         string description
-        string idempotency_key
+        string idempotency_key UK "Уникальный ключ идемпотентности"
         timestamp created_at
     }
 
@@ -258,6 +262,25 @@ erDiagram
         integer free_sessions_remaining
         timestamp created_at
         timestamp updated_at
+    }
+
+    PENDING_PAYMENTS {
+        string id PK
+        string yookassa_payment_id UK
+        string user_id FK
+        decimal amount
+        string plan
+        string idempotency_key UK "Гарантия уникальности"
+        string status "pending|completed|failed"
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    PROCESSED_WEBHOOK_EVENTS {
+        string id PK
+        string event_id UK "ID события YooKassa"
+        timestamp processed_at
+        timestamp created_at
     }
 ```
 
@@ -873,48 +896,118 @@ export const walletApi = {
 };
 ```
 
-#### **OpenAI интеграция**
+#### **OpenAI интеграция (Backend-Only Security)**
 
+##### **🚨 Критическая важность Backend-Only подхода:**
+
+**Проблема с Frontend OpenAI:**
 ```typescript
-// src/services/openai.ts
+// ❌ КАТАСТРОФИЧЕСКАЯ УЯЗВИМОСТЬ
 import OpenAI from 'openai';
-
 const openai = new OpenAI({
-  apiKey: import.meta.env.VITE_OPENAI_API_KEY,
-  dangerouslyAllowBrowser: true
+  apiKey: import.meta.env.VITE_OPENAI_API_KEY, // КЛЮЧ В БРАУЗЕРЕ!
+  dangerouslyAllowBrowser: true // РАЗРЕШЕНИЕ НА УГРОЗУ!
 });
+```
 
-// Сервис чата
-export const chatService = {
-  async createChatCompletion(params: OpenAI.Chat.ChatCompletionCreateParams) {
-    return openai.chat.completions.create(params);
-  }
-};
+**Реальные риски:**
+- 🔓 **Утечка API ключа** через DevTools или network logs
+- 💰 **Неограниченное использование** - кто угодно может делать запросы
+- 📈 **Взрывной рост расходов** - OpenAI bill в тысячи долларов за дни
+- 🚫 **Блокировка аккаунта** OpenAI за abuse
+- ⚖️ **Юридические риски** - нарушение terms of service
 
-// Сервис распознавания речи
-export const transcriptionService = {
-  async createTranscription(file: File, options?: any) {
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('model', 'whisper-1');
-
-    if (options?.language) formData.append('language', options.language);
-    if (options?.prompt) formData.append('prompt', options.prompt);
-
-    return openai.audio.transcriptions.create({
-      file,
-      model: 'whisper-1',
-      ...options
+**✅ Решение: Backend-Only архитектура**
+```typescript
+// 🔐 БЕЗОПАСНО: Ключ на сервере, контролируемый доступ
+// src/services/api.ts - Frontend вызывает backend
+export const aiService = {
+  async sendMessage(sessionId: string, message: string, userId: string) {
+    return apiCall('/api/chat/messages', { // Через backend API
+      method: 'POST',
+      body: { sessionId, message, userId, role: 'user' }
     });
   }
 };
 
-// Сервис синтеза речи
-export const ttsService = {
-  async createSpeech(params: OpenAI.Audio.SpeechCreateParams) {
-    return openai.audio.speech.create(params);
+// server/services/openai.js - Backend контролирует доступ
+import OpenAI from 'openai';
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY, // 🔐 ЗАЩИЩЕНО НА СЕРВЕРЕ
+});
+```
+
+**Архитектурные преимущества:**
+- 🔒 **API ключ защищен** от утечек
+- 💰 **Контроль бюджета** через серверные метрики
+- 🚦 **Rate limiting** на уровне приложения
+- 📊 **Мониторинг использования** AI
+- 🛡️ **Защита от злоупотреблений**
+
+```typescript
+// ✅ БЕЗОПАСНЫЙ Frontend код
+// src/services/api.ts - Frontend только вызывает backend
+export const aiService = {
+  // Чат с ИИ-психологом через backend
+  async sendMessage(sessionId: string, message: string, userId: string) {
+    return apiCall('/api/chat/messages', {
+      method: 'POST',
+      body: { sessionId, message, userId, role: 'user' }
+    });
+  },
+
+  // Транскрибация через backend
+  async transcribeAudio(audioBlob: Blob) {
+    const formData = new FormData();
+    formData.append('file', audioBlob);
+
+    return apiCall('/api/audio/transcriptions', {
+      method: 'POST',
+      body: formData
+    });
+  },
+
+  // Синтез речи через backend
+  async generateSpeech(text: string, voice = 'alloy') {
+    return apiCall('/api/audio/speech', {
+      method: 'POST',
+      body: { text, voice, speed: 1.0 }
+    });
   }
 };
+
+// server/services/openai.js - Backend OpenAI сервис
+import OpenAI from 'openai';
+
+class OpenAIService {
+  constructor() {
+    this.client = new OpenAI({
+      apiKey: process.env.OPENAI_API_KEY, // 🔐 Ключ на сервере
+    });
+  }
+
+  // Сервис чата
+  async createChatCompletion(params) {
+    return this.client.chat.completions.create(params);
+  }
+
+  // Сервис распознавания речи
+  async createTranscription(audioBuffer, options = {}) {
+    return this.client.audio.transcriptions.create({
+      file: audioBuffer,
+      model: 'whisper-1',
+      language: 'ru',
+      ...options
+    });
+  }
+
+  // Сервис синтеза речи
+  async createSpeech(params) {
+    return this.client.audio.speech.create(params);
+  }
+}
+
+export const openaiService = new OpenAIService();
 
 // Промпт для ИИ-психолога
 export function buildPsychologistPrompt(userProfile?: any): string {
@@ -1239,20 +1332,35 @@ app.post('/api/audio/transcriptions', upload.single('file'), async (req, res) =>
 });
 ```
 
-### 💰 **Интеграция платежей (YooKassa)**
+### 💰 **Интеграция платежей (YooKassa) - Идемпотентность как контракт**
 
-#### **Создание платежа**
+#### **Принцип идемпотентности:**
+```
+┌─────────────┐    ┌─────────────┐    ┌─────────────┐
+│  YooKassa   │───▶│  Webhook    │───▶│  Database   │
+│   Payment   │    │  Handler    │    │  Transaction│
+└─────────────┘    └─────────────┘    └─────────────┘
+       │                   │                   │
+       │                   │                   │
+   Уникальный         Генерация          Уникальный
+   payment_id       idempotency_key    индекс БД
+```
+
+#### **Создание платежа с идемпотентностью**
 
 ```typescript
-// server/app.js - Payment Creation
+// server/app.js - Payment Creation with Idempotency
 app.post('/api/payments/create', async (req, res) => {
   try {
     const { amount, currency = 'RUB', description, userId, plan } = req.body;
 
     // Валидация входных данных
-    if (!amount || !userId) {
+    if (!amount || !userId || !plan) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
+
+    // Генерация idempotency key для предотвращения дублирования
+    const idempotencyKey = `payment_${userId}_${plan}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
     // Создание платежа в YooKassa
     const payment = await yookassaClient.createPayment({
@@ -1269,8 +1377,19 @@ app.post('/api/payments/create', async (req, res) => {
       metadata: {
         userId,
         plan,
+        idempotencyKey, // Сохраняем для вебхука
         createdAt: new Date().toISOString()
       }
+    });
+
+    // Сохраняем информацию о созданном платеже (pending)
+    await paymentService.savePendingPayment({
+      yookassaPaymentId: payment.id,
+      userId,
+      amount: parseFloat(amount),
+      plan,
+      idempotencyKey,
+      status: 'pending'
     });
 
     res.json({
@@ -1287,13 +1406,14 @@ app.post('/api/payments/create', async (req, res) => {
 });
 ```
 
-#### **Обработка вебхуков**
+#### **Обработка вебхуков с гарантированной идемпотентностью**
 
 ```typescript
-// server/app.js - Webhook Handler
+// server/app.js - Idempotent Webhook Handler (At-Least-Once Safe)
 app.post('/api/payments/webhook', async (req, res) => {
   try {
     const event = req.body;
+    const eventId = event.id || `webhook_${Date.now()}`;
 
     // Верификация подписи YooKassa
     const isValidSignature = yookassaClient.verifyWebhookSignature(
@@ -1302,28 +1422,156 @@ app.post('/api/payments/webhook', async (req, res) => {
     );
 
     if (!isValidSignature) {
+      console.warn(`Invalid webhook signature for event ${eventId}`);
       return res.status(400).json({ error: 'Invalid signature' });
+    }
+
+    // Идемпотентная обработка: проверяем, не обрабатывали ли уже это событие
+    const processedEvent = await paymentService.getProcessedEvent(eventId);
+    if (processedEvent) {
+      console.log(`Event ${eventId} already processed, skipping`);
+      return res.json({ received: true, duplicate: true });
     }
 
     // Обработка события платежа
     if (event.event === 'payment.succeeded') {
       const { payment } = event.object;
-      const { userId, plan } = payment.metadata;
+      const { userId, plan, idempotencyKey } = payment.metadata;
 
-      // Зачисление средств на кошелек
-      await walletService.credit(userId, payment.amount.value, `Пополнение: ${plan}`);
+      console.log(`Processing payment success: ${payment.id}, user: ${userId}`);
 
-      console.log(`Payment succeeded: ${payment.id} for user ${userId}`);
+      // 🔒 КРИТИЧЕСКИ ВАЖНО: Используем транзакцию БД для атомарности
+      await db.transaction(async (tx) => {
+        // 1. Проверяем, не обрабатывали ли уже этот платеж (по idempotency_key)
+        const existingTransaction = await tx.select()
+          .from(walletTransactions)
+          .where(eq(walletTransactions.idempotencyKey, idempotencyKey))
+          .limit(1);
+
+        if (existingTransaction.length > 0) {
+          console.log(`Payment ${payment.id} already processed (idempotency_key: ${idempotencyKey})`);
+          return; // Тихо выходим, транзакция успешна
+        }
+
+        // 2. Зачисляем средства на кошелек
+        await walletService.credit(userId, payment.amount.value, `Пополнение: ${plan}`, idempotencyKey, tx);
+
+        // 3. Обновляем статус платежа
+        await paymentService.updatePaymentStatus(payment.id, 'completed', tx);
+
+        // 4. Отмечаем событие как обработанное
+        await paymentService.markEventProcessed(eventId, tx);
+
+        console.log(`Payment ${payment.id} processed successfully for user ${userId}`);
+      });
+
+    } else if (event.event === 'payment.failed') {
+      const { payment } = event.object;
+
+      // Отмечаем платеж как failed
+      await paymentService.updatePaymentStatus(payment.id, 'failed');
+
+      console.log(`Payment ${payment.id} failed`);
     }
 
     res.json({ received: true });
 
   } catch (error) {
     console.error('Webhook processing error:', error);
+
+    // Для вебхуков возвращаем 500, чтобы YooKassa повторила отправку
+    // (at-least-once delivery гарантирует, что платеж будет обработан)
     res.status(500).json({ error: 'Webhook processing failed' });
   }
 });
 ```
+
+#### **Сервис платежей с идемпотентностью**
+
+```typescript
+// server/services/paymentService.js
+class PaymentService {
+  // Сохранение pending платежа
+  async savePendingPayment(paymentData) {
+    return db.insert(pendingPayments).values({
+      id: createId(),
+      yookassaPaymentId: paymentData.yookassaPaymentId,
+      userId: paymentData.userId,
+      amount: paymentData.amount,
+      plan: paymentData.plan,
+      idempotencyKey: paymentData.idempotencyKey,
+      status: 'pending',
+      createdAt: new Date()
+    });
+  }
+
+  // Проверка обработанного события
+  async getProcessedEvent(eventId) {
+    const result = await db.select()
+      .from(processedWebhookEvents)
+      .where(eq(processedWebhookEvents.eventId, eventId))
+      .limit(1);
+
+    return result[0] || null;
+  }
+
+  // Отметка события как обработанного
+  async markEventProcessed(eventId, tx = db) {
+    return tx.insert(processedWebhookEvents).values({
+      id: createId(),
+      eventId,
+      processedAt: new Date()
+    });
+  }
+
+  // Обновление статуса платежа
+  async updatePaymentStatus(yookassaPaymentId, status, tx = db) {
+    return tx.update(pendingPayments)
+      .set({
+        status,
+        updatedAt: new Date()
+      })
+      .where(eq(pendingPayments.yookassaPaymentId, yookassaPaymentId));
+  }
+}
+
+export const paymentService = new PaymentService();
+```
+
+#### **Схема БД с идемпотентностью**
+
+```sql
+-- Таблица для отслеживания обработанных вебхук событий
+CREATE TABLE processed_webhook_events (
+  id TEXT PRIMARY KEY,
+  event_id TEXT UNIQUE NOT NULL,  -- Уникальный ID события от YooKassa
+  processed_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- Таблица для pending платежей
+CREATE TABLE pending_payments (
+  id TEXT PRIMARY KEY,
+  yookassa_payment_id TEXT UNIQUE NOT NULL,
+  user_id TEXT NOT NULL,
+  amount DECIMAL(10,2) NOT NULL,
+  plan TEXT NOT NULL,
+  idempotency_key TEXT UNIQUE NOT NULL,  -- Уникальный ключ операции
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Уникальный индекс на idempotency_key в транзакциях кошелька
+CREATE UNIQUE INDEX idx_wallet_transactions_idempotency
+ON wallet_transactions(idempotency_key);
+```
+
+#### **Безопасность идемпотентности:**
+- **🔒 Уникальный индекс БД** предотвращает дублирование транзакций
+- **🔄 At-least-once delivery** гарантирует обработку платежей даже при сбоях
+- **⚡ Атомарные транзакции** обеспечивают консистентность данных
+- **📝 Логирование** всех операций для аудита
 
 ### 📊 **API эндпоинты**
 
