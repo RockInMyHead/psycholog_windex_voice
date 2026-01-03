@@ -101,9 +101,9 @@ cp .env.example .env
 
 ```env
 # ===========================================
-# OPENAI CONFIGURATION
+# FRONTEND CONFIGURATION
 # ===========================================
-VITE_OPENAI_API_KEY=sk-your-openai-api-key-here
+# OpenAI API key is NOT needed in frontend - all AI calls go through backend
 
 # ===========================================
 # SERVER CONFIGURATION
@@ -998,9 +998,10 @@ PORT=1033
 DATABASE_URL=/opt/zen-mind-mate/zen-mind-mate.db
 
 # ===========================================
-# OPENAI CONFIGURATION
+# OPENAI CONFIGURATION (BACKEND ONLY)
 # ===========================================
-VITE_OPENAI_API_KEY=sk-your-production-openai-key
+# OpenAI API keys are configured on the backend server
+# Frontend does not need access to OpenAI keys
 
 # ===========================================
 # PAYMENT CONFIGURATION

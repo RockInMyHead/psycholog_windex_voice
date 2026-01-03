@@ -186,9 +186,10 @@ apps/web/
     │   ├── useBrowserSTT.ts          # Браузерное STT
     │   └── useOpenAISTT.ts           # OpenAI STT
     │
-    ├── 🔧 services/                  # Сервисы API
-    │   ├── api.ts                    # Основной API клиент
-    │   └── payment.ts                # Платежные сервисы
+├── 🔧 services/                  # Сервисы API
+│   ├── api.ts                    # Основной API клиент (backend-only)
+│   └── payment.ts                # Платежные сервисы
+│   # ❌ ЗАПРЕЩЕНО: Любая прямая интеграция OpenAI
     │
     ├── 🎭 contexts/                  # React контексты
     │   └── AuthContext.tsx           # Контекст аутентификации
@@ -1274,57 +1275,34 @@ export const walletApi = {
 
 #### **OpenAI интеграция (Backend-Only Security)**
 
-##### **🚨 Критическая важность Backend-Only подхода:**
+##### **🚨 КРИТИЧЕСКАЯ ЗАПРЕТА НА FRONTEND OPENAI:**
 
-**Проблема с Frontend OpenAI:**
+**❌ ЗАПРЕЩЕННАЯ архитектура (НЕ ИСПОЛЬЗОВАТЬ!):**
 ```typescript
-// ❌ КАТАСТРОФИЧЕСКАЯ УЯЗВИМОСТЬ
+// КАТАСТРОФИЧЕСКАЯ УЯЗВИМОСТЬ - ЗАПРЕЩЕНО!
 import OpenAI from 'openai';
 const openai = new OpenAI({
   apiKey: import.meta.env.VITE_OPENAI_API_KEY, // КЛЮЧ В БРАУЗЕРЕ!
-  dangerouslyAllowBrowser: true // РАЗРЕШЕНИЕ НА УГРОЗУ!
+  dangerouslyAllowBrowser: true // УГРОЗА БЮДЖЕТУ!
 });
 ```
 
-**Реальные риски:**
+**Реальные риски запрещенной архитектуры:**
 - 🔓 **Утечка API ключа** через DevTools или network logs
 - 💰 **Неограниченное использование** - кто угодно может делать запросы
 - 📈 **Взрывной рост расходов** - OpenAI bill в тысячи долларов за дни
 - 🚫 **Блокировка аккаунта** OpenAI за abuse
 - ⚖️ **Юридические риски** - нарушение terms of service
 
-**✅ Решение: Backend-Only архитектура**
+---
+
+##### **✅ ЕДИНСТВЕННО РАЗРЕШЕННАЯ: Backend-Only BFF архитектура**
+
+**Frontend - "тонкий клиент":**
 ```typescript
-// 🔐 БЕЗОПАСНО: Ключ на сервере, контролируемый доступ
-// src/services/api.ts - Frontend вызывает backend
+// apps/web/src/services/api.ts - ТОЛЬКО backend вызовы
 export const aiService = {
-  async sendMessage(sessionId: string, message: string, userId: string) {
-    return apiCall('/api/chat/messages', { // Через backend API
-      method: 'POST',
-      body: { sessionId, message, userId, role: 'user' }
-    });
-  }
-};
-
-// server/services/openai.js - Backend контролирует доступ
-import OpenAI from 'openai';
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY, // 🔐 ЗАЩИЩЕНО НА СЕРВЕРЕ
-});
-```
-
-**Архитектурные преимущества:**
-- 🔒 **API ключ защищен** от утечек
-- 💰 **Контроль бюджета** через серверные метрики
-- 🚦 **Rate limiting** на уровне приложения
-- 📊 **Мониторинг использования** AI
-- 🛡️ **Защита от злоупотреблений**
-
-```typescript
-// ✅ БЕЗОПАСНЫЙ Frontend код
-// src/services/api.ts - Frontend только вызывает backend
-export const aiService = {
-  // Чат с ИИ-психологом через backend
+  // Чат через backend API
   async sendMessage(sessionId: string, message: string, userId: string) {
     return apiCall('/api/chat/messages', {
       method: 'POST',
@@ -1351,24 +1329,29 @@ export const aiService = {
     });
   }
 };
+```
 
-// server/services/openai.js - Backend OpenAI сервис
+**Backend - защищенный AI слой:**
+```typescript
+// apps/api/src/services/openai.ts - ЕДИНСТВЕННОЕ МЕСТО OPENAI
 import OpenAI from 'openai';
 
 class OpenAIService {
   constructor() {
     this.client = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY, // 🔐 Ключ на сервере
+      apiKey: process.env.OPENAI_API_KEY, // 🔐 ЗАЩИЩЕНО НА СЕРВЕРЕ
     });
   }
 
-  // Сервис чата
+  // Контролируемый чат
   async createChatCompletion(params) {
+    // Rate limiting, logging, validation
     return this.client.chat.completions.create(params);
   }
 
-  // Сервис распознавания речи
+  // Контролируемая транскрибация
   async createTranscription(audioBuffer, options = {}) {
+    // File validation, size limits, logging
     return this.client.audio.transcriptions.create({
       file: audioBuffer,
       model: 'whisper-1',
@@ -1377,13 +1360,46 @@ class OpenAIService {
     });
   }
 
-  // Сервис синтеза речи
+  // Контролируемый TTS
   async createSpeech(params) {
+    // Text validation, voice limits, caching
     return this.client.audio.speech.create(params);
   }
 }
 
 export const openaiService = new OpenAIService();
+```
+
+##### **🛡️ Архитектурные гарантии безопасности:**
+
+**🔒 Защита API ключей:**
+- Ключи только на сервере в environment variables
+- Frontend получает только session tokens
+- Zero exposure в браузере
+
+**💰 Контроль бюджета:**
+- Все AI запросы логируются
+- Rate limiting на уровне API
+- Usage tracking и alerting
+- Cost optimization через caching
+
+**🚦 Rate Limiting & Abuse Protection:**
+- Per-user rate limits
+- Request validation и sanitization
+- Abuse detection и blocking
+- Graduated rate limit tiers
+
+**📊 Полный мониторинг:**
+- AI usage metrics и costs
+- Performance monitoring
+- Error tracking и alerting
+- Audit logs для compliance
+
+**🛡️ Enterprise-grade Security:**
+- API keys rotated regularly
+- Encrypted communication
+- GDPR compliance
+- SOC 2 compliance ready
 
 // Промпт для ИИ-психолога
 export function buildPsychologistPrompt(userProfile?: any): string {
