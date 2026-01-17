@@ -64,8 +64,13 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
             const userSubscription = await subscriptionApi.getUserSubscription(sessionResponse.user?.id);
             setSubscription(userSubscription);
             console.log('[AuthContext] User subscription loaded');
-          } catch (subError) {
-            console.error('[AuthContext] Error loading subscription:', subError);
+          } catch (subError: any) {
+            if (subError?.status === 404) {
+              console.log('[AuthContext] No active subscription found (404)');
+              setSubscription(null);
+            } else {
+              console.error('[AuthContext] Error loading subscription:', subError);
+            }
           }
         } else {
           console.log('[AuthContext] No active session found');
@@ -99,8 +104,13 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
           const userSubscription = await subscriptionApi.getUserSubscription(authenticatedUser?.id);
           setSubscription(userSubscription);
           console.log('[AuthContext] User subscription loaded');
-        } catch (subError) {
-          console.error('[AuthContext] Error loading subscription during login:', subError);
+        } catch (subError: any) {
+          if (subError?.status === 404) {
+            console.log('[AuthContext] No active subscription found during login (404)');
+            setSubscription(null);
+          } else {
+            console.error('[AuthContext] Error loading subscription during login:', subError);
+          }
           // Don't fail login if subscription loading fails
         }
         return true;
@@ -133,8 +143,13 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
         const userSubscription = await subscriptionApi.getUserSubscription(newUser?.id);
         setSubscription(userSubscription);
         console.log('[AuthContext] User subscription loaded');
-      } catch (subError) {
-        console.error('[AuthContext] Error loading subscription during registration:', subError);
+      } catch (subError: any) {
+        if (subError?.status === 404) {
+          console.log('[AuthContext] No active subscription found during registration (404)');
+          setSubscription(null);
+        } else {
+          console.error('[AuthContext] Error loading subscription during registration:', subError);
+        }
         // Don't fail registration if subscription loading fails
       }
       return true;

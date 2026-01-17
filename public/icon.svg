@@ -1,0 +1,41 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#7c3aed;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#a855f7;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient id="mindGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#ffffff;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#f3f4f6;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+
+  <!-- Фон -->
+  <circle cx="256" cy="256" r="256" fill="url(#bgGradient)"/>
+
+  <!-- Голова/мозг -->
+  <ellipse cx="256" cy="200" rx="120" ry="100" fill="url(#mindGradient)"/>
+  <ellipse cx="256" cy="220" rx="100" ry="80" fill="url(#mindGradient)" opacity="0.8"/>
+
+  <!-- Мозговые извилины -->
+  <path d="M180 180 Q200 160 220 180 Q240 200 260 180 Q280 160 300 180 Q320 200 340 180"
+        stroke="#7c3aed" stroke-width="8" fill="none" stroke-linecap="round"/>
+  <path d="M190 200 Q210 220 230 200 Q250 180 270 200 Q290 220 310 200 Q330 180 350 200"
+        stroke="#7c3aed" stroke-width="6" fill="none" stroke-linecap="round"/>
+  <path d="M180 240 Q200 260 220 240 Q240 220 260 240 Q280 260 300 240 Q320 220 340 240"
+        stroke="#7c3aed" stroke-width="4" fill="none" stroke-linecap="round"/>
+
+  <!-- Глаза -->
+  <circle cx="220" cy="190" r="8" fill="#7c3aed"/>
+  <circle cx="292" cy="190" r="8" fill="#7c3aed"/>
+  <circle cx="222" cy="188" r="3" fill="#ffffff"/>
+  <circle cx="294" cy="188" r="3" fill="#ffffff"/>
+
+  <!-- Улыбка -->
+  <path d="M230 220 Q256 240 282 220" stroke="#7c3aed" stroke-width="4" fill="none" stroke-linecap="round"/>
+
+  <!-- Символ мира/баланса внизу -->
+  <circle cx="256" cy="380" r="40" fill="none" stroke="#ffffff" stroke-width="6"/>
+  <path d="M236 350 L236 390 M276 350 L276 390 M216 370 L296 370"
+        stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -10,7 +10,7 @@ import { useAuth } from "@/contexts/AuthContext";
 
 const Profile = () => {
   const { user: authUser, logout } = useAuth();
-  const [user, setUser] = useState<{ id: string; name: string; email: string } | null>(null);
+  const [user, setUser] = useState<{ id: string; name: string; email: string; created_at?: number; updated_at?: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -70,8 +70,10 @@ const Profile = () => {
     }
   };
 
-  const formatDate = (date: Date | string) => {
-    const dateObj = typeof date === 'string' ? new Date(date) : date;
+  const formatDate = (date: Date | string | number | null) => {
+    if (!date) return 'Неизвестно';
+    const dateObj = typeof date === 'string' || typeof date === 'number' ? new Date(date) : date;
+    if (isNaN(dateObj.getTime())) return 'Неизвестно';
     return dateObj.toLocaleDateString('ru-RU', {
       day: 'numeric',
       month: 'long',
@@ -108,7 +110,7 @@ const Profile = () => {
               <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground mb-6">
                 <Calendar className="w-4 h-4" />
                 <span>
-                  {loading ? "Загрузка..." : `С нами с ${user ? formatDate(user?.createdAt) : ''}`}
+                  {loading ? "Загрузка..." : `С нами с ${user ? formatDate(user?.created_at) : ''}`}
                 </span>
               </div>
             </Card>

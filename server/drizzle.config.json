@@ -1,0 +1,10 @@
+{
+  "dialect": "sqlite",
+  "schema": "./db/schema/index.ts",
+  "dbCredentials": {
+    "url": "./data/app.db"
+  },
+  "migrations": {
+    "prefix": "timestamp"
+  }
+}

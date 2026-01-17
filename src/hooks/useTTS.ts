@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { psychologistAI } from '@/services/openai';
+import { audioApi } from '@/services/api';
 
 interface UseTTSProps {
   onPlaybackStatusChange?: (isPlaying: boolean) => void;
@@ -283,14 +283,20 @@ export const useTTS = ({ onPlaybackStatusChange }: UseTTSProps = {}) => {
 
         console.log(`[TTS] Processing sentence (ID: ${callId}): "${sentence}"`);
         try {
-          const audioBuffer = await psychologistAI.synthesizeSpeech(sentence);
-          console.log(`[TTS] Synthesized sentence (ID: ${callId}): "${sentence}"`);
+          // Call backend TTS API (с fallback системой)
+          const audioResult = await audioApi.synthesizeSpeech(sentence, {
+            model: 'silero_ru',
+            voice: 'eugene',
+            speed: 1.0,
+            emotion: 'neutral'
+          });
+          console.log(`[TTS] Synthesized sentence (ID: ${callId}): "${sentence}" (size: ${audioResult.buffer.byteLength}, type: ${audioResult.type})`);
 
           if (generationIdRef.current !== myGenId) break;
 
-          if (audioBuffer && audioBuffer.byteLength > 0) {
-            audioQueueRef.current.push(audioBuffer);
-            console.log(`[TTS] Added to queue (ID: ${callId}): ${audioBuffer.byteLength} bytes`);
+          if (audioResult.buffer && audioResult.buffer.byteLength > 0) {
+            audioQueueRef.current.push(audioResult.buffer);
+            console.log(`[TTS] Added to queue (ID: ${callId}): ${audioResult.buffer.byteLength} bytes`);
             // Запускаем воспроизведение, если сейчас не играет
             if (!isPlayingAudioRef.current) {
               console.log(`[TTS] Starting playback (ID: ${callId})`);

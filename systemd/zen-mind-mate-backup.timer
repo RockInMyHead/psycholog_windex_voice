@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Windexs-Психолог SQLite backup hourly
+Requires=windexs-psycholog-backup.service
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=windexs-psycholog-backup.service
+
+[Install]
+WantedBy=timers.target

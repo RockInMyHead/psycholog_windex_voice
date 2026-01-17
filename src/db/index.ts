@@ -3,7 +3,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import * as schema from './schema';
 
 // Create database connection
-const sqlite = new Database('./zen-mind-mate.db', { verbose: console.log });
+const sqlite = new Database('./windexs-psycholog.db', { verbose: console.log });
 
 // Create drizzle instance
 export const db = drizzle(sqlite, { schema });

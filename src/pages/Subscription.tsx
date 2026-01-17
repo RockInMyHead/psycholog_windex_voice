@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import Navigation from "@/components/Navigation";
 import { useAuth } from "@/contexts/AuthContext";
-import { walletApi } from "@/services/api";
+import { walletApi, subscriptionApi } from "@/services/api";
+import { subscriptionService } from "@/services/subscription";
+import { notifications } from "@/utils/notifications";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,11 +30,14 @@ const Subscription = () => {
   const [topupAmount, setTopupAmount] = useState(300);
   const [topupLoading, setTopupLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [purchaseLoading, setPurchaseLoading] = useState(false);
+  const [chatSubscriptionExpiry, setChatSubscriptionExpiry] = useState<Date | null>(null);
+  const [chatSubscriptionPlan, setChatSubscriptionPlan] = useState<string>('');
 
   const rates = useMemo(
     () => [
       { label: "Звонок с Марком", price: "8₽ / мин", sub: "Списывается за полные минуты", icon: Phone },
-      { label: "Чат с Марком", price: "1 слово = 0.2₽", sub: "Расчёт по словам/токенам", icon: MessageCircle },
+      { label: "Чат с Марком", price: "99₽ / мес", sub: "Ежемесячная подписка", icon: MessageCircle },
     ],
     []
   );
@@ -52,21 +57,60 @@ const Subscription = () => {
     }
   };
 
+  const getSubscriptionDisplayName = (plan: string) => {
+    switch (plan) {
+      case 'premium':
+        return 'Премиум подписка';
+      case 'trial_3_days':
+        return 'Пробная подписка';
+      case 'chat_monthly':
+        return 'Ежемесячная подписка';
+      default:
+        return 'Активная подписка';
+    }
+  };
+
+  const checkChatSubscription = async () => {
+    if (!user) return;
+
+    try {
+      const subscription = await subscriptionService.getUserSubscription(user.id);
+      console.log('Checking chat subscription:', subscription);
+      // Проверяем любую активную подписку, которая дает доступ к чату
+      // (premium, trial_3_days, или chat_monthly)
+      if (subscription && subscription.status === 'active' &&
+          ['premium', 'trial_3_days', 'chat_monthly'].includes(subscription.plan) &&
+          subscription.expiresAt) {
+        const expiryDate = new Date(subscription.expiresAt);
+        console.log('Subscription is active, expires:', expiryDate);
+        if (expiryDate > new Date()) {
+          setChatSubscriptionExpiry(expiryDate);
+          setChatSubscriptionPlan(subscription.plan);
+          console.log('Set expiry date:', expiryDate, 'plan:', subscription.plan);
+        } else {
+          setChatSubscriptionExpiry(null);
+          setChatSubscriptionPlan('');
+          console.log('Subscription expired');
+        }
+      } else {
+        setChatSubscriptionExpiry(null);
+        setChatSubscriptionPlan('');
+        console.log('No active subscription found');
+      }
+    } catch (error) {
+      console.error('Error checking chat subscription:', error);
+      setChatSubscriptionExpiry(null);
+    }
+  };
+
   const handleTopUp = async () => {
     if (!user) return;
     if (topupAmount <= 0) {
       setError("Введите сумму больше 0");
       return;
     }
-    try {
-      setTopupLoading(true);
-      setError(null);
 
-      // Создаем платёж в ЮMoney/ЮKassa и уходим на redirect
-      const response = await fetch("/api/payments/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+    const requestData = {
           amount: {
             value: topupAmount.toFixed(2),
             currency: "RUB",
@@ -99,7 +143,17 @@ const Subscription = () => {
               },
             ],
           },
-        }),
+    };
+
+    try {
+      setTopupLoading(true);
+      setError(null);
+
+      // Создаем платёж в ЮMoney/ЮKassa и уходим на redirect
+      const response = await fetch("/api/payments/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestData),
       });
 
       if (!response.ok) {
@@ -108,25 +162,142 @@ const Subscription = () => {
       }
 
       const payment = await response.json();
+
+      if (!payment || typeof payment !== 'object') {
+        throw new Error("Invalid payment response format");
+      }
+
+      // Check if it's an error response
+      if (payment.ok === false) {
+        throw new Error(payment.error?.message || "Payment creation failed");
+      }
+
       // Сохраняем ID платежа для последующей верификации после возврата
-      if (payment?.id) {
-        localStorage.setItem("pending_payment_id", payment?.id);
+      if (payment?.data?.paymentId) {
+        localStorage.setItem("pending_payment_id", payment.data.paymentId);
         localStorage.setItem("pending_payment_user", user?.id);
       }
 
-      const redirectUrl = payment?.confirmation?.confirmation_url || payment?.confirmation?.url;
-      if (redirectUrl) {
-        window.location.href = redirectUrl;
+      const redirectUrl = payment?.data?.paymentUrl;
+      console.log("Redirect URL:", redirectUrl);
+      console.log("Redirect URL type:", typeof redirectUrl);
+      console.log("Redirect URL starts with http:", redirectUrl?.startsWith('http'));
+
+      if (redirectUrl && typeof redirectUrl === 'string' && redirectUrl.startsWith('http')) {
+        console.log("Redirecting to:", redirectUrl);
+
+        // Try different redirect methods
+        try {
+          // Method 1: Direct location change
+          window.location.assign(redirectUrl);
+          return;
+        } catch (redirectError) {
+          console.error("Direct redirect failed:", redirectError);
+
+          try {
+            // Method 2: Open in new window
+            const newWindow = window.open(redirectUrl, '_blank');
+            if (newWindow) {
+              setError("Оплата открыта в новом окне. После оплаты вернитесь на эту страницу.");
+              return;
+            }
+          } catch (windowError) {
+            console.error("New window failed:", windowError);
+          }
+
+          // Method 3: Show link to user
+          setError(`Не удалось автоматически перейти к оплате. Откройте эту ссылку в браузере: ${redirectUrl}`);
         return;
+        }
       }
 
       // Если по какой-то причине нет redirect URL
-      setError("Не удалось получить ссылку на оплату.");
+      console.error("No redirect URL found in payment response");
+      console.error("Full payment response:", payment);
+      setError("Не удалось получить ссылку на оплату. Попробуйте обновить страницу и попробовать снова.");
     } catch (err: any) {
       console.error("Top-up failed:", err);
-      setError("Не удалось пополнить кошелек");
+      console.error("Error type:", err.constructor.name);
+      console.error("Error message:", err.message);
+
+      if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
+        setError("Проблема с подключением к серверу. Проверьте интернет-соединение.");
+      } else if (err.message.includes('non-JSON response')) {
+        setError("Ошибка сервера. Попробуйте обновить страницу.");
+      } else {
+        setError("Не удалось пополнить кошелек: " + err.message);
+      }
     } finally {
       setTopupLoading(false);
+    }
+  };
+
+  const handlePurchaseChat = async () => {
+    if (!user) {
+      setError("Необходимо войти в систему");
+      return;
+    }
+
+    const CHAT_SUBSCRIPTION_PRICE = 99; // 99 рублей за месяц
+
+    try {
+      setPurchaseLoading(true);
+      setError(null);
+
+      // Проверяем баланс
+      const walletData = await walletApi.getWallet(user.id);
+      const balance = walletData?.balance || 0;
+
+      if (balance < CHAT_SUBSCRIPTION_PRICE) {
+        setError(`Недостаточно средств. На балансе ${balance.toFixed(2)}₽, нужно ${CHAT_SUBSCRIPTION_PRICE}₽`);
+        return;
+      }
+
+      // Списываем деньги
+      const idempotencyKey = `chat_subscription_${user.id}_${Date.now()}`;
+      await walletApi.debit(user.id, CHAT_SUBSCRIPTION_PRICE, 'chat_subscription', idempotencyKey);
+
+      // Создаем подписку на чат в базе данных
+      await subscriptionService.createChatSubscription(user.id);
+
+      // Обновляем баланс и статус подписки
+      await loadWallet();
+      await checkChatSubscription();
+
+      // Получаем дату окончания подписки
+      const subscription = await subscriptionService.getUserSubscription(user.id);
+      const expiresAt = subscription?.expiresAt ? new Date(subscription.expiresAt) : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+      // Показываем успех с информацией о сроке действия
+      const expiryDate = expiresAt.toLocaleDateString('ru-RU', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric'
+      });
+
+      notifications.success(
+        "Подписка на чат активирована!",
+        `Теперь вы можете общаться с Марком. Подписка активна до ${expiryDate}.`
+      );
+
+      // Небольшая задержка перед перенаправлением, чтобы пользователь увидел уведомление
+      setTimeout(() => {
+        window.location.href = '/chat';
+      }, 2000);
+
+    } catch (err: any) {
+      console.error("Chat purchase failed:", err);
+
+      if (err.message?.includes('insufficient') || err.status === 402) {
+        setError("Недостаточно средств на балансе");
+      } else if (err.message?.includes('subscription') || err.message?.includes('already')) {
+        setError("У вас уже есть активная подписка на чат");
+        window.location.href = '/chat';
+      } else {
+        setError("Не удалось оформить подписку: " + (err.message || "Неизвестная ошибка"));
+      }
+    } finally {
+      setPurchaseLoading(false);
     }
   };
 
@@ -154,8 +325,13 @@ const Subscription = () => {
       }
     };
 
-    verifyPayment();
-    loadWallet();
+    const initializeData = async () => {
+      await verifyPayment();
+      await loadWallet();
+      await checkChatSubscription();
+    };
+
+    initializeData();
   }, [user]);
 
   return (
@@ -168,9 +344,9 @@ const Subscription = () => {
             <Badge className="px-3 py-1 bg-primary/10 text-primary border border-primary/20">
               Кошелёк и тарифы
             </Badge>
-            <h1 className="text-3xl sm:text-4xl font-bold text-foreground">Оплата по минутам</h1>
+            <h1 className="text-3xl sm:text-4xl font-bold text-foreground">Тарифы и оплата</h1>
             <p className="text-muted-foreground">
-              Звонок: 8₽/мин • Чат: 2₽/мин. Пополните кошелёк и общайтесь без ограничений.
+              Звонок: 8₽/мин • Чат: подписка 99₽/мес. Пополните кошелёк и общайтесь без ограничений.
             </p>
           </div>
 
@@ -184,7 +360,7 @@ const Subscription = () => {
                 {loading ? (
                   <span className="text-muted-foreground text-sm">Загрузка...</span>
                 ) : (
-                  <span className="text-2xl font-bold">{wallet ? `${wallet.balance.toFixed(2)}₽` : "--"}</span>
+                  <span className="text-2xl font-bold">{typeof wallet?.balance === 'number' ? `${wallet.balance.toFixed(2)}₽` : "--"}</span>
                 )}
               </div>
               <div className="mt-4 space-y-3">
@@ -220,6 +396,8 @@ const Subscription = () => {
               <div className="space-y-3">
                 {rates.map((rate) => {
                   const Icon = rate.icon;
+                  const isChatSubscription = rate.label === "Чат с Марком";
+
                   return (
                     <div key={rate.label} className="flex items-center justify-between p-3 rounded-lg bg-muted/60">
                       <div className="flex items-center gap-3">
@@ -229,7 +407,31 @@ const Subscription = () => {
                           <div className="text-sm text-muted-foreground">{rate.sub}</div>
                         </div>
                       </div>
-                      <div className="text-lg font-semibold whitespace-nowrap">{rate.price}</div>
+                      <div className="flex items-center gap-2">
+                        <div className="text-lg font-semibold whitespace-nowrap">{rate.price}</div>
+                        {isChatSubscription && (
+                          chatSubscriptionExpiry ? (
+                            <div className="text-sm text-muted-foreground ml-2">
+                              <div className="font-medium text-green-600">{getSubscriptionDisplayName(chatSubscriptionPlan)}</div>
+                              <div>до {chatSubscriptionExpiry.toLocaleDateString('ru-RU', {
+                                day: 'numeric',
+                                month: 'long',
+                                year: 'numeric'
+                              })}</div>
+                              {console.log('Rendering expiry:', chatSubscriptionExpiry, 'plan:', chatSubscriptionPlan)}
+                            </div>
+                          ) : (
+                            <Button
+                              onClick={() => handlePurchaseChat()}
+                              disabled={purchaseLoading || !user}
+                              size="sm"
+                              className="ml-2"
+                            >
+                              {purchaseLoading ? "Покупка..." : "Купить"}
+                            </Button>
+                          )
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -256,7 +458,7 @@ const Subscription = () => {
                     </div>
                     <div className={tx.type === 'topup' ? 'text-green-600 font-semibold' : 'text-destructive font-semibold'}>
                       {tx.type === 'topup' ? '+' : '-'}
-                      {(tx.amountRub ?? tx.amount / 100).toFixed(2)}₽
+                      {typeof tx.amount === 'number' ? (tx.amountRub ?? tx.amount / 100).toFixed(2) : '0.00'}₽
                     </div>
                   </div>
                 ))}

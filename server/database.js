@@ -1,5 +1,6 @@
-// Server-side database service wrapper
-// This wraps the client-side database functions for server use
+// DEPRECATED: All services migrated to modules/
+// This file provides temporary compatibility exports
+// TODO: Remove after all imports updated to use modules/ directly
 
 const Database = require('better-sqlite3');
 const { drizzle } = require('drizzle-orm/better-sqlite3');
@@ -200,7 +201,9 @@ const schema = {
 };
 
 // Create database connection
-const sqlite = new Database('../zen-mind-mate.db');
+const path = require('path');
+const DB_PATH = process.env.SQLITE_PATH || path.join(__dirname, './data/app.db');
+const sqlite = new Database(DB_PATH);
 
 // Create drizzle instance
 const db = drizzle(sqlite, { schema });
@@ -283,7 +286,7 @@ function toPublicUser(user) {
 }
 
 // --- Helpers ---
-async function creditSignupBonus(userId, amountKopecks = 100000) { // 1000 ₽
+async function creditSignupBonus(userId, amountKopecks = 10000) { // 100 ₽
   if (!userId) return;
 
   // Если бонус уже начислен — выходим
@@ -535,12 +538,13 @@ const chatService = {
     }));
   },
 
-  async getUserChatSessions(userId, limit = 10) {
-    const result = await db.select()
-      .from(schema.chatSessions)
-      .where(eq(schema.chatSessions.userId, userId))
-      .orderBy(desc(schema.chatSessions.createdAt))
-      .limit(limit);
+  async getUserChatSessions(tx, userId, limit = 20, offset = 0) {
+    const result = await tx.select()
+      .from(chatSessions)
+      .where(eq(chatSessions.userId, userId))
+      .orderBy(desc(chatSessions.createdAt))
+      .limit(limit)
+      .offset(offset);
 
     return result.map(session => ({
       ...session,
@@ -1088,7 +1092,12 @@ const subscriptionService = {
     const subscriptionId = `sub_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
     const now = new Date();
 
-    logger.subscription.created(userId, plan, subscriptionId);
+    logger.structuredLog('info', 'subscription', 'Subscription created', null, {
+      userId,
+      plan,
+      subscriptionId,
+      action: 'subscription_created'
+    });
 
     // Определяем параметры подписки в зависимости от плана
     let subscriptionData = {
@@ -1116,6 +1125,17 @@ const subscriptionService = {
         // Бесплатные сессии для новых пользователей
         subscriptionData.freeSessionsRemaining = 3;
         subscriptionData.audioSessionsLimit = 3;
+        subscriptionData.status = 'active';
+        break;
+      case 'trial_3_days':
+        // 3 дня бесплатного доступа к чату и голосовому общению
+        subscriptionData.audioSessionsLimit = 10; // 10 сессий за 3 дня
+        subscriptionData.expiresAt = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000); // 3 дня
+        subscriptionData.status = 'active';
+        break;
+      case 'chat_monthly':
+        // Месячная подписка на чат
+        subscriptionData.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000); // 30 дней
         subscriptionData.status = 'active';
         break;
       default:
@@ -1148,7 +1168,11 @@ const subscriptionService = {
         })
         .where(eq(schema.subscriptions.id, existingSubscription.id));
 
-      logger.subscription.updated(userId, { audioSessionsLimit: newLimit });
+      logger.structuredLog('info', 'subscription', 'Subscription updated', null, {
+        userId,
+        audioSessionsLimit: newLimit,
+        action: 'subscription_updated'
+      });
       return existingSubscription.id;
 
       return existingSubscription.id;
@@ -1188,8 +1212,8 @@ const subscriptionService = {
       return null; // У пользователя уже есть подписка
     }
 
-    // Создаем бесплатную подписку
-    return await this.createSubscription(userId, 'free_trial', null);
+    // Создаем 3-дневную пробную подписку
+    return await this.createSubscription(userId, 'trial_3_days', null);
   },
 
   async updateSubscriptionStatus(subscriptionId, status) {
@@ -1696,18 +1720,23 @@ const sessionService = {
 };
 
 module.exports = {
-  userService,
-  chatService,
-  audioCallService,
-  meditationService,
-  quoteService,
-  userStatsService,
+  // Migrated services - redirect to modules
+  userService: require('./modules/users/users.service'),
+  userProfileService: require('./modules/profiles/profiles.service'),
+  quoteService: require('./modules/quotes/quotes.service'),
+  meditationService: require('./modules/meditations/meditations.service'),
+  userStatsService: require('./modules/stats/stats.service'),
+  accessService: require('./modules/access/access.service'),
+
+  // Already migrated services
+  chatService: require('./modules/chat/chat.service'),
+  audioCallService: require('./modules/audioCalls/audioCalls.service'),
+  memoryService: require('./modules/memory/memory.service'),
+  walletService: require('./modules/wallet/wallet.service'),
+
+  // Legacy services - keep for compatibility
   subscriptionService,
-  memoryService,
-  userProfileService,
   conversationHistoryService,
-  accessService,
-  walletService,
   sessionService,
   _ensureUserPasswordColumn,
   db,

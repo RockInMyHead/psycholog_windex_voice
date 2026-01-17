@@ -129,7 +129,7 @@ curl https://psycholog.windexs.ru/api/users/USER_ID/audio-access
 **Решение:**
 1. Проверьте логи webhook: `tail -f server/server.log`
 2. Убедитесь, что metadata содержит `userId` и `plan`
-3. Проверьте базу данных: `sqlite3 zen-mind-mate.db "SELECT * FROM subscriptions WHERE user_id = 'USER_ID';"`
+3. Проверьте базу данных: `sqlite3 windexs-psycholog.db "SELECT * FROM subscriptions WHERE user_id = 'USER_ID';"`
 
 ### Проблема: Модальное окно не появляется
 **Решение:**

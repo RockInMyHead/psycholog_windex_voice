@@ -1,158 +1,246 @@
-const fs = require('fs');
+const winston = require('winston');
+const DailyRotateFile = require('winston-daily-rotate-file');
 const path = require('path');
 
-// Уровни логирования
-const LOG_LEVELS = {
-  ERROR: 0,
-  WARN: 1,
-  INFO: 2,
-  DEBUG: 3
-};
+// Создаем Winston logger с JSON форматом
+const logger = winston.createLogger({
+  level: process.env.LOG_LEVEL || 'info',
+  format: winston.format.combine(
+    winston.format.timestamp(),
+    winston.format.errors({ stack: true }),
+    winston.format.json()
+  ),
+  defaultMeta: { service: 'windexs-psycholog' },
+  transports: [
+    // Консоль для разработки
+    new winston.transports.Console({
+      format: winston.format.combine(
+        winston.format.colorize(),
+        winston.format.simple()
+      )
+    }),
 
-// Текущий уровень логирования (можно менять через переменную окружения)
-const CURRENT_LEVEL = LOG_LEVELS[process.env.LOG_LEVEL || 'INFO'];
+    // Ротируемые файлы для production
+    new DailyRotateFile({
+      filename: path.join(__dirname, '..', 'logs', 'app-%DATE%.log'),
+      datePattern: 'YYYY-MM-DD',
+      maxSize: '20m',
+      maxFiles: '14d',
+      format: winston.format.json()
+    }),
 
-// Цвета для консоли
-const colors = {
-  reset: '\x1b[0m',
-  red: '\x1b[31m',
-  yellow: '\x1b[33m',
-  blue: '\x1b[34m',
-  green: '\x1b[32m',
-  gray: '\x1b[90m'
-};
+    // Отдельный файл для ошибок
+    new DailyRotateFile({
+      filename: path.join(__dirname, '..', 'logs', 'error-%DATE%.log'),
+      datePattern: 'YYYY-MM-DD',
+      level: 'error',
+      maxSize: '20m',
+      maxFiles: '30d',
+      format: winston.format.json()
+    })
+  ]
+});
 
-// Функция для форматирования времени
-function formatTimestamp() {
-  const now = new Date();
-  return now.toISOString().replace('T', ' ').slice(0, -5); // YYYY-MM-DD HH:mm:ss
-}
-
-// Функция для форматирования сообщения
-function formatMessage(level, context, message, data = null) {
-  const timestamp = formatTimestamp();
-  const levelStr = level.toUpperCase().padEnd(5);
-  const contextStr = context ? `[${context}]` : '';
-
-  let formatted = `${colors.gray}${timestamp}${colors.reset} ${levelStr} ${contextStr} ${message}`;
-
-  if (data && CURRENT_LEVEL >= LOG_LEVELS.DEBUG) {
-    formatted += `\n${colors.gray}${JSON.stringify(data, null, 2)}${colors.reset}`;
-  }
-
-  return formatted;
-}
-
-// Основная функция логирования
-function log(level, context, message, data = null) {
-  if (LOG_LEVELS[level.toUpperCase()] > CURRENT_LEVEL) {
-    return;
-  }
-
-  let color = colors.reset;
-  switch (level.toUpperCase()) {
-    case 'ERROR':
-      color = colors.red;
-      break;
-    case 'WARN':
-      color = colors.yellow;
-      break;
-    case 'INFO':
-      color = colors.green;
-      break;
-    case 'DEBUG':
-      color = colors.blue;
-      break;
-  }
-
-  const formatted = formatMessage(level, context, message, data);
-  console.log(`${color}${formatted}${colors.reset}`);
-
-  // Для ошибок также пишем в файл
-  if (level === 'error') {
-    writeToFile('ERROR', context, message, data);
-  }
-}
-
-// Функция для записи ошибок в файл
-function writeToFile(level, context, message, data) {
-  try {
-    const logDir = path.join(__dirname, '..', 'logs');
-    if (!fs.existsSync(logDir)) {
-      fs.mkdirSync(logDir, { recursive: true });
-    }
-
-    const today = new Date().toISOString().split('T')[0];
-    const logFile = path.join(logDir, `error-${today}.log`);
-
+// Функция для создания структурированного лог-объекта
+function createLogEntry(level, module, message, req = null, extra = {}) {
     const logEntry = {
       timestamp: new Date().toISOString(),
       level,
-      context,
+    module,
       message,
-      data: data || null
-    };
+    ...extra
+  };
 
-    fs.appendFileSync(logFile, JSON.stringify(logEntry) + '\n');
-  } catch (error) {
-    // Если не можем записать в файл, просто выводим в консоль
-    console.error('Failed to write to log file:', error.message);
+  // Добавляем информацию о запросе, если есть
+  if (req) {
+    logEntry.requestId = req.requestId;
+    logEntry.userId = req.user?.id || req.body?.userId || req.params?.userId;
+    logEntry.method = req.method;
+    logEntry.url = req.originalUrl || req.url;
+    logEntry.ip = req.ip || req.connection?.remoteAddress;
+    logEntry.userAgent = req.get('User-Agent');
   }
+
+  return logEntry;
 }
 
-// Экспортируем функции логирования
-const logger = {
-  error: (context, message, data) => log('error', context, message, data),
-  warn: (context, message, data) => log('warn', context, message, data),
-  info: (context, message, data) => log('info', context, message, data),
-  debug: (context, message, data) => log('debug', context, message, data),
+// Основные функции логирования
+logger.structuredLog = (level, module, message, req = null, extra = {}) => {
+  const logEntry = createLogEntry(level, module, message, req, extra);
+  logger.log(level, logEntry);
+};
 
-  // Специализированные функции для разных типов операций
-  user: {
-    created: (userId, email) => log('info', 'USER', `Пользователь создан: ${email} (${userId})`),
-    found: (userId, email) => log('debug', 'USER', `Пользователь найден: ${email} (${userId})`),
-    notFound: (email) => log('debug', 'USER', `Пользователь не найден: ${email}`),
-    error: (operation, error, userId = null) => log('error', 'USER', `Ошибка ${operation}${userId ? ` для пользователя ${userId}` : ''}`, { error: error.message })
+// HTTP request logging middleware
+logger.httpLogger = (req, res, next) => {
+  const startTime = Date.now();
+
+  // Логируем входящий запрос
+  logger.structuredLog('info', 'http', 'Request received', req, {
+    body: req.method === 'POST' ? sanitizeBody(req.body) : undefined,
+    query: req.query,
+    params: req.params
+  });
+
+  // Перехватываем завершение ответа
+  res.on('finish', () => {
+    const duration = Date.now() - startTime;
+    const level = res.statusCode >= 400 ? 'warn' : 'info';
+
+    logger.structuredLog(level, 'http', 'Request completed', req, {
+      status: res.statusCode,
+      durationMs: duration,
+      contentLength: res.get('Content-Length')
+    });
+  });
+
+  next();
+};
+
+// Специализированные функции для разных модулей
+logger.chat = {
+  message: (req, sessionId, content, role) => {
+    logger.structuredLog('info', 'chat', 'Chat message', req, {
+      sessionId,
+      contentLength: content.length,
+      role,
+      action: 'message_sent'
+    });
   },
 
-  subscription: {
-    created: (userId, plan, subscriptionId) => log('info', 'SUBSCRIPTION', `Подписка создана: ${plan} для ${userId} (${subscriptionId})`),
-    updated: (userId, changes) => log('info', 'SUBSCRIPTION', `Подписка обновлена для ${userId}`, changes),
-    error: (operation, error, userId = null) => log('error', 'SUBSCRIPTION', `Ошибка ${operation}${userId ? ` для пользователя ${userId}` : ''}`, { error: error.message })
+  aiResponse: (req, sessionId, response, duration) => {
+    logger.structuredLog('info', 'chat', 'AI response generated', req, {
+      sessionId,
+      responseLength: response.length,
+      durationMs: duration,
+      action: 'ai_response'
+    });
   },
 
-  audio: {
-    callStarted: (userId, callId) => log('info', 'AUDIO', `Звонок начат: ${userId} (${callId})`),
-    callEnded: (callId, duration) => log('info', 'AUDIO', `Звонок завершен: ${callId} (${duration} сек)`),
-    sessionUsed: (userId, remaining) => log('info', 'AUDIO', `Сессия использована: ${userId}, осталось ${remaining}`),
-    error: (operation, error, callId = null) => log('error', 'AUDIO', `Ошибка ${operation}${callId ? ` звонка ${callId}` : ''}`, { error: error.message })
+  error: (req, error, sessionId = null) => {
+    logger.structuredLog('error', 'chat', 'Chat error', req, {
+      sessionId,
+      error: error.message,
+      stack: error.stack
+    });
+  }
+};
+
+logger.ai = {
+  request: (req, type, model, tokensIn = null, tokensOut = null) => {
+    logger.structuredLog('info', 'ai', 'AI request', req, {
+      type, // chat, stt, tts
+      model,
+      tokensIn,
+      tokensOut,
+      action: 'ai_request'
+    });
   },
 
-  payment: {
-    created: (paymentId, amount, userId) => log('info', 'PAYMENT', `Платеж создан: ${paymentId}, ${amount} руб, пользователь ${userId}`),
-    succeeded: (paymentId, userId) => log('info', 'PAYMENT', `Платеж успешен: ${paymentId}, пользователь ${userId}`),
-    failed: (paymentId, error) => log('error', 'PAYMENT', `Платеж неудачен: ${paymentId}`, { error }),
-    error: (operation, error, paymentId = null) => log('error', 'PAYMENT', `Ошибка ${operation}${paymentId ? ` платежа ${paymentId}` : ''}`, { error: error.message })
+  error: (req, type, error, model = null) => {
+    logger.structuredLog('error', 'ai', 'AI error', req, {
+      type,
+      model,
+      error: error.message,
+      action: 'ai_error'
+    });
   },
 
-  api: {
-    request: (method, url, userId = null) => log('debug', 'API', `${method} ${url}${userId ? ` (user: ${userId})` : ''}`),
-    error: (method, url, status, error, userId = null) => log('error', 'API', `${method} ${url} -> ${status}${userId ? ` (user: ${userId})` : ''}`, { error: error.message })
+  duration: (req, type, durationMs, model) => {
+    logger.structuredLog('info', 'ai', 'AI duration', req, {
+      type,
+      model,
+      durationMs,
+      action: 'ai_duration'
+    });
+  }
+};
+
+logger.payments = {
+  created: (req, paymentId, amount, plan) => {
+    logger.structuredLog('info', 'payments', 'Payment created', req, {
+      paymentId,
+      amount,
+      plan,
+      action: 'payment_created'
+    });
   },
 
-  openai: {
-    request: (type, tokens = null) => log('debug', 'OPENAI', `Запрос ${type}${tokens ? ` (${tokens} токенов)` : ''}`),
-    error: (type, error) => log('error', 'OPENAI', `Ошибка ${type}`, { error: error.message })
+  webhook: (req, eventId, paymentId, status) => {
+    logger.structuredLog('info', 'payments', 'Webhook processed', req, {
+      eventId,
+      paymentId,
+      status,
+      action: 'webhook_processed'
+    });
   },
 
-  db: {
-    error: (operation, error, table = null) => log('error', 'DB', `Ошибка ${operation}${table ? ` в таблице ${table}` : ''}`, { error: error.message }),
-    // Не логируем успешные операции БД, чтобы не засорять логи
+  credited: (req, paymentId, amount) => {
+    logger.structuredLog('info', 'payments', 'Payment credited', req, {
+      paymentId,
+      amount,
+      action: 'payment_credited'
+    });
+  }
+};
+
+logger.wallet = {
+  credit: (req, userId, amount, reason) => {
+    logger.structuredLog('info', 'wallet', 'Wallet credited', req, {
+      userId,
+      amount,
+      reason,
+      action: 'wallet_credit'
+    });
   },
 
-  server: {
-    started: (port, protocol = 'HTTP') => log('info', 'SERVER', `Сервер запущен на порту ${port} (${protocol})`),
-    error: (error) => log('error', 'SERVER', 'Ошибка сервера', { error: error.message })
+  debit: (req, userId, amount, reason) => {
+    logger.structuredLog('info', 'wallet', 'Wallet debited', req, {
+      userId,
+      amount,
+      reason,
+      action: 'wallet_debit'
+    });
+  }
+};
+
+// Утилита для очистки чувствительных данных из body
+function sanitizeBody(body) {
+  if (!body || typeof body !== 'object') return body;
+
+  const sanitized = { ...body };
+
+  // Удаляем чувствительные поля
+  const sensitiveFields = ['password', 'token', 'secret', 'key', 'authorization'];
+  sensitiveFields.forEach(field => {
+    if (sanitized[field]) {
+      sanitized[field] = '[REDACTED]';
+    }
+  });
+
+  // Ограничиваем размер больших полей
+  Object.keys(sanitized).forEach(key => {
+    if (typeof sanitized[key] === 'string' && sanitized[key].length > 1000) {
+      sanitized[key] = sanitized[key].substring(0, 1000) + '...[TRUNCATED]';
+    }
+  });
+
+  return sanitized;
+}
+
+logger.server = {
+  started: (port, protocol) => {
+    logger.structuredLog('info', 'server', `Server started on port ${port} (${protocol})`, null, {
+      port,
+      protocol,
+      action: 'server_started'
+    });
+  },
+
+  stopped: (reason = null) => {
+    logger.structuredLog('info', 'server', 'Server stopped', null, {
+      reason,
+      action: 'server_stopped'
+    });
   }
 };
 

@@ -37,12 +37,21 @@ npm run build
 
 На сервере в папке `/opt/psycholog-backend/`:
 
-1. Создать `.env` файл:
+1. **Создать директорию для БД:**
+```bash
+sudo mkdir -p /opt/psycholog-data
+sudo chown -R $USER:$USER /opt/psycholog-data
+```
+
+2. Создать `.env` файл:
 ```bash
 cat > .env << 'EOF'
 PORT=1033
 NODE_ENV=production
 VITE_OPENAI_API_KEY=your_real_openai_api_key_here
+
+# Путь к БД (персистентное хранение)
+SQLITE_PATH=/opt/psycholog-data/app.db
 
 # Прокси (опционально)
 USE_PROXY=false
@@ -69,6 +78,30 @@ pm2 startup
 # Вариант с systemd (см. psycholog-api.service)
 sudo systemctl start psycholog-api
 sudo systemctl enable psycholog-api
+```
+
+4. **Настроить бэкап БД:**
+```bash
+# Создать скрипт бэкапа
+cat > /opt/psycholog-backend/backup-db.sh << 'EOF'
+#!/bin/bash
+BACKUP_DIR="/opt/psycholog-backups"
+DB_PATH="/opt/psycholog-data/app.db"
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+
+mkdir -p $BACKUP_DIR
+cp $DB_PATH $BACKUP_DIR/app_$TIMESTAMP.db
+
+# Удалить бэкапы старше 30 дней
+find $BACKUP_DIR -name "app_*.db" -mtime +30 -delete
+
+echo "Database backup created: $BACKUP_DIR/app_$TIMESTAMP.db"
+EOF
+
+chmod +x /opt/psycholog-backend/backup-db.sh
+
+# Добавить в cron для ежечасного бэкапа
+echo "0 * * * * /opt/psycholog-backend/backup-db.sh" | crontab -
 ```
 
 ### Шаг 3: Настроить Nginx

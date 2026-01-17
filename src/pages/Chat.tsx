@@ -2,11 +2,11 @@ import { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
-import { Send, Mic, Square, Loader2, Volume2, VolumeX } from "lucide-react";
+import { Send, Mic, Square, Loader2, Volume2, VolumeX, Plus } from "lucide-react";
 import Navigation from "@/components/Navigation";
-import { userApi, chatApi, memoryApi, walletApi } from "@/services/api";
+import { userApi, chatApi, memoryApi, walletApi, audioApi, subscriptionApi } from "@/services/api";
 import { useAuth } from "@/contexts/AuthContext";
-import { psychologistAI } from "@/services/openai";
+// AI calls handled by backend
 import { useAudioRecorder } from "@/hooks/useAudioRecorder";
 
 interface Message {
@@ -31,14 +31,11 @@ const Chat = () => {
   const [isProcessingAudio, setIsProcessingAudio] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
-  const [billingError, setBillingError] = useState<string | null>(null);
   const [sessionDuration, setSessionDuration] = useState(0);
   const [sessionWarningShown, setSessionWarningShown] = useState(false);
   const messagesRef = useRef<Message[]>([]);
   const memoryRef = useRef<string>("");
   const sessionTimerRef = useRef<number | null>(null);
-  const billingTimerRef = useRef<number | null>(null);
-  const [billingCostPreview, setBillingCostPreview] = useState<string | null>(null);
   const {
     isRecording,
     startRecording,
@@ -69,6 +66,32 @@ const Chat = () => {
     initializeChat();
   }, [authUser]);
 
+  const handleNewChat = async () => {
+    try {
+      if (!user) return;
+
+      // Создаем новую сессию
+      const session = await chatApi.createChatSession(user.id, 'Новая сессия');
+
+      // Обновляем текущую сессию
+      setCurrentSessionId(session.id);
+
+      // Очищаем сообщения
+      setMessages([]);
+      messagesRef.current = [];
+
+      // Очищаем память
+      memoryRef.current = "";
+
+      // Останавливаем все активные процессы
+      stopSpeaking();
+
+      console.log('New chat session created:', session.id);
+    } catch (error) {
+      console.error('Error creating new chat:', error);
+    }
+  };
+
   const initializeChat = async () => {
     try {
       setLoading(true);
@@ -78,39 +101,64 @@ const Chat = () => {
       const userData = await userApi.getOrCreateUser(email, name);
       setUser(userData);
 
+      // Check chat subscription access
+      try {
+        const chatAccessCheck = await subscriptionApi.checkChatAccess(userData.id);
+        if (!chatAccessCheck.allowed) {
+          console.log('Chat access denied:', chatAccessCheck.reason);
+          // Redirect to subscription page if no access
+          window.location.href = '/subscription?reason=chat_required';
+          return;
+        }
+      } catch (error) {
+        console.warn('Error checking chat access:', error);
+        // Continue anyway in case of error
+      }
+
       const existingMemory = await memoryApi.getMemory(userData.id, "chat");
       memoryRef.current = existingMemory ?? "";
 
-      // Create new chat session
-      const session = await chatApi.createChatSession(userData.id, 'Новая сессия');
-      setCurrentSessionId(session.id);
+      // Try to find existing chat sessions
+      let sessionId;
+      try {
+        const sessionsResponse = await chatApi.getUserChatSessions(userData.id, 1, 0);
+        if (sessionsResponse.sessions && sessionsResponse.sessions.length > 0) {
+          // Use the most recent session
+          const latestSession = sessionsResponse.sessions[0];
+          sessionId = latestSession.sessionId || latestSession.id;
+          setCurrentSessionId(sessionId);
+          console.log('Using existing chat session:', sessionId);
+        }
+      } catch (error) {
+        console.warn('Error getting user sessions, will create new one:', error);
+      }
 
-      // Add initial bot message
-      await chatApi.addChatMessage(
-        session.id,
-        userData.id,
-        "Здравствуйте. Я Марк, психолог. Расскажите, что привело вас сюда?",
-        "assistant"
-      );
+      // If no existing session found, create new one
+      if (!sessionId) {
+        const session = await chatApi.createChatSession(userData.id, 'Новая сессия');
+        sessionId = session.sessionId || session.id;
+        setCurrentSessionId(sessionId);
 
-      // Load messages for this session
-      await loadMessages(session.id);
+        // Add initial bot message only for new sessions
+        await chatApi.addChatMessage(
+          sessionId,
+          userData.id,
+          "Здравствуйте. Я Марк, психолог. Расскажите, что привело вас сюда?",
+          "assistant"
+        );
+
+        console.log('Created new chat session:', sessionId);
+      }
+
+      // Load messages for the session
+      await loadMessages(sessionId);
 
       // Запускаем таймер сессии
       startSessionTimer();
 
     } catch (error) {
       console.error('Error initializing chat:', error);
-
-      // Show user-friendly error message
-      const errorMessage = error instanceof Error ? error.message : 'Неизвестная ошибка';
-      if (errorMessage.includes('fetch') || errorMessage.includes('network') || errorMessage.includes('Failed to fetch')) {
-        setBillingError("Не удается подключиться к серверу. Проверьте интернет-соединение.");
-      } else if (errorMessage.includes('500') || errorMessage.includes('Server error')) {
-        setBillingError("Ошибка сервера. Попробуйте перезагрузить страницу.");
-      } else {
-        setBillingError("Ошибка инициализации чата. Попробуйте перезагрузить страницу.");
-      }
+      // Error is logged, user will see loading state cleared
     } finally {
       setLoading(false);
     }
@@ -167,27 +215,18 @@ const Chat = () => {
 
 Говори от первого лица, естественно и по-человечески. Максимум три-четыре предложения.`;
 
-      const conversationForSummary = [
-        ...messagesRef.current.map(msg => ({
-          role: msg.sender as 'user' | 'assistant',
-          content: msg.text
-        })),
-        { role: 'user' as const, content: summaryPrompt }
-      ];
+      // Call backend to get AI summary and save it
+      const result = await chatApi.addChatMessage(currentSessionId, user.id, summaryPrompt, "user");
 
-      const summaryResponse = await psychologistAI.getResponse(conversationForSummary, memoryRef.current);
-
-      // Сохраняем в БД
-      await chatApi.addChatMessage(currentSessionId, user.id, summaryResponse, "assistant");
-
-      const botMessage: Message = {
-        id: Date.now().toString(),
-        text: summaryResponse,
-        sender: "assistant",
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, botMessage]);
+      if (result.assistantMessage) {
+        const botMessage: Message = {
+          id: result.assistantMessage.id,
+          text: result.assistantMessage.content,
+          sender: "assistant",
+          timestamp: new Date(result.assistantMessage.timestamp),
+        };
+        setMessages((prev) => [...prev, botMessage]);
+      }
 
     } catch (error) {
       console.error('Error generating session summary:', error);
@@ -232,12 +271,14 @@ const Chat = () => {
 
   const loadMessages = async (sessionId: string) => {
     try {
-      const chatMessages = await chatApi.getChatMessages(sessionId);
+      const data = await chatApi.getChatMessages(sessionId);
+      // Backend returns { sessionId, messages: [] }
+      const chatMessages = data.messages || [];
       const formattedMessages = chatMessages.map(msg => ({
         id: msg.id,
         text: msg.content,
         sender: msg.role as "user" | "assistant",
-        timestamp: msg.timestamp,
+        timestamp: new Date(msg.timestamp),
       }));
       setMessages(formattedMessages);
     } catch (error) {
@@ -255,14 +296,6 @@ const Chat = () => {
     messagesRef.current = messages;
   }, [messages]);
 
-  const sanitizeAssistantResponse = (text: string) => {
-    const withoutWord = text.replace(/\bсегодня\b/gi, "");
-    return withoutWord
-      .replace(/\s{2,}/g, " ")
-      .replace(/\s([?.!,])/g, "$1")
-      .trim();
-  };
-
   const sendMessage = async (content: string) => {
     console.log('[Chat] sendMessage called with content:', content);
     console.log('[Chat] currentSessionId:', currentSessionId, 'user:', user);
@@ -272,108 +305,84 @@ const Chat = () => {
       return;
     }
 
+    // 1. Добавляем сообщение пользователя сразу в интерфейс
+    const tempUserMsgId = `temp-user-${Date.now()}`;
+    const userMsg: Message = {
+      id: tempUserMsgId,
+      text: content,
+      sender: "user",
+      timestamp: new Date(),
+    };
+    setMessages(prev => [...prev, userMsg]);
+
     try {
-      // Биллинг: считаем токены на вход и выход. 1 токен = 0.05₽.
-      const tokensIn = estimateTokens(content);
-      const costIn = tokensIn * 0.05;
-      const idempotencyIn = `chat-${currentSessionId}-msg-in-${Date.now()}`;
+      // Чат полностью бесплатный - убираем всю логику платежей
 
-      // Списываем за входящие токены
-      try {
-        await walletApi.debit(user.id, costIn, 'chat_token', idempotencyIn);
-        setBillingError(null);
-        setBillingCostPreview(`Списано за ввод ${costIn.toFixed(2)}₽ (${tokensIn} ток.)`);
-        setTimeout(() => setBillingCostPreview(null), 6000);
-      } catch (err: any) {
-        if (err?.status === 402) {
-          setBillingError("Недостаточно средств. Пополните кошелёк.");
-          return;
-        } else {
-          console.error('Chat billing error (input):', err);
-          setBillingError("Не удалось списать оплату за сообщение.");
-          return;
-        }
-      }
-
-      // Save user message to database
-      await chatApi.addChatMessage(currentSessionId, user.id, content, "user");
-
-      // Add to local state
-      const userMessage: Message = {
-        id: Date.now().toString(), // Temporary ID for local state
-        text: content,
-        sender: "user",
-        timestamp: new Date(),
-      };
-
-      setMessages(prev => [...prev, userMessage]);
-
-      // Get AI response
+      // 1. Начинаем стриминг ответа ассистента
       setIsTyping(true);
-      try {
-        // Prepare conversation history for AI
-        const conversationHistory = messagesRef.current.concat(userMessage).map(msg => ({
-          role: msg.sender as 'user' | 'assistant',
-          content: msg.text
-        }));
+      
+      let assistantText = "";
+      const assistantMsgId = `assistant-streaming-${Date.now()}`;
+      let isFirstChunk = true;
 
-        const rawBotResponse = await psychologistAI.getResponse(conversationHistory, memoryRef.current);
-        const botResponse = sanitizeAssistantResponse(rawBotResponse);
-
-        // Списываем за выходящие токены (ответ ассистента)
-        const tokensOut = estimateTokens(botResponse);
-        const costOut = tokensOut * 0.05;
-        const idempotencyOut = `chat-${currentSessionId}-msg-out-${Date.now()}`;
-        try {
-          await walletApi.debit(user.id, costOut, 'chat_token', idempotencyOut);
-          setBillingError(null);
-          setBillingCostPreview(`Списано за ввод ${costIn.toFixed(2)}₽ (${tokensIn} ток.) + вывод ${costOut.toFixed(2)}₽ (${tokensOut} ток.)`);
-          setTimeout(() => setBillingCostPreview(null), 8000);
-        } catch (err: any) {
-          if (err?.status === 402) {
-            setBillingError("Недостаточно средств для ответа. Пополните кошелёк.");
-            setIsTyping(false);
-            return;
+      await chatApi.streamChatMessage(
+        currentSessionId,
+        user.id,
+        content,
+        (chunk) => {
+          // Callback на каждый чанк
+          if (isFirstChunk) {
+            setIsTyping(false); // Прячем индикатор когда пошел первый текст
+            
+            // Создаем сообщение ассистента при получении первого чанка
+            setMessages(prev => [...prev, {
+              id: assistantMsgId,
+              text: chunk,
+              sender: "assistant",
+              timestamp: new Date(),
+            }]);
+            
+            assistantText = chunk;
+            isFirstChunk = false;
           } else {
-            console.error('Chat billing error (output):', err);
-            setBillingError("Не удалось списать оплату за ответ.");
-            setIsTyping(false);
-            return;
+            assistantText += chunk;
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId ? { ...msg, text: assistantText } : msg
+            ));
           }
+        },
+        async (data) => {
+          // Callback по завершении
+          
+          // Обновляем временные ID на реальные из базы
+          if (data.userMessage || data.assistantMessage) {
+            setMessages(prev => prev.map(msg => {
+              if (msg.id === tempUserMsgId && data.userMessage) {
+                return { ...msg, id: data.userMessage.id };
+              }
+              if (msg.id === assistantMsgId && data.assistantMessage) {
+                return { ...msg, id: data.assistantMessage.id, text: data.assistantMessage.content };
+              }
+              return msg;
+            }));
+          }
+
+          // Чат бесплатный - платежи за ответы ассистента убраны
+
+          // Update memory local reference
+          memoryRef.current = `User: ${content}\nAssistant: ${botResponse}`;
+          setIsTyping(false);
+        },
+        (error) => {
+          console.error('[Chat] Streaming error:', error);
+          setIsTyping(false);
         }
-
-        // Save bot message to database
-        await chatApi.addChatMessage(currentSessionId, user.id, botResponse, "assistant");
-
-        const botMessage: Message = {
-          id: (Date.now() + 1).toString(),
-          text: botResponse,
-          sender: "assistant",
-          timestamp: new Date(),
-        };
-        setMessages((prev) => [...prev, botMessage]);
-        await updateConversationMemory(content, botResponse);
-      } catch (error) {
-        console.error('Error getting AI response:', error);
-        // Fallback message
-        const fallbackMessage = "Извините, я временно недоступен. Можете рассказать подробнее о том, что вас беспокоит?";
-
-        await chatApi.addChatMessage(currentSessionId, user.id, fallbackMessage, "assistant");
-
-        const botMessage: Message = {
-          id: (Date.now() + 1).toString(),
-          text: fallbackMessage,
-          sender: "assistant",
-          timestamp: new Date(),
-        };
-        setMessages((prev) => [...prev, botMessage]);
-        await updateConversationMemory(content, fallbackMessage);
-      } finally {
-        setIsTyping(false);
-      }
+      );
 
     } catch (error) {
       console.error('Error sending message:', error);
+      setBillingError("Ошибка при отправке сообщения. Попробуйте еще раз.");
+      setIsTyping(false);
     }
   };
 
@@ -389,27 +398,6 @@ const Chat = () => {
 
     setInputValue("");
     await sendMessage(text);
-  };
-
-  const updateConversationMemory = async (userText: string, assistantText: string) => {
-    if (!user || !currentSessionId) {
-      return;
-    }
-
-    try {
-      // Сохраняем в БД с sessionId и обновляем локальную память
-      const updatedMemory = await memoryApi.appendMemory(
-        user.id,
-        "chat",
-        currentSessionId,
-        userText,
-        assistantText
-      );
-      memoryRef.current = updatedMemory;
-      console.log("[Chat] Memory updated and saved to DB");
-    } catch (error) {
-      console.error('Error updating chat memory:', error);
-    }
   };
 
   const handleToggleRecording = async () => {
@@ -442,27 +430,9 @@ const Chat = () => {
           if (audioBlob && audioBlob.size > 0) {
             try {
               console.log('[Voice] Starting transcription...');
-
-              // Use server API instead of direct OpenAI call
-              const formData = new FormData();
-              formData.append('file', audioBlob, 'voice.webm');
-              formData.append('model', 'whisper-1');
-              formData.append('language', 'ru');
-              formData.append('response_format', 'text');
-              formData.append('prompt', 'Разговор с психологом. Короткие фразы: Привет, Да, Нет, Хорошо, Понял.');
-
-              const response = await fetch('/api/audio/transcriptions', {
-                method: 'POST',
-                body: formData
-              });
-
-              if (!response.ok) {
-                const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-                throw new Error(`Server error: ${response.status} - ${errorData.error?.message || 'Unknown error'}`);
-              }
-
-              const transcription = await response.json();
-              const text = (transcription.text || transcription).toString().trim();
+              
+              const result = await audioApi.transcribe(audioBlob);
+              const text = result.text.trim();
               console.log('[Voice] Server transcription result:', text);
 
               if (text.length > 0) {
@@ -483,7 +453,6 @@ const Chat = () => {
               console.error('[Voice] Transcription error:', error);
               const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
-              // More specific error messages
               if (errorMessage.includes('401') || errorMessage.includes('403')) {
                 setAudioError("Ошибка авторизации OpenAI API. Проверьте настройки.");
               } else if (errorMessage.includes('429')) {
@@ -491,7 +460,7 @@ const Chat = () => {
               } else if (errorMessage.includes('Connection') || errorMessage.includes('Network')) {
                 setAudioError("Проблема с интернет-соединением. Проверьте подключение.");
               } else {
-              setAudioError("Голосовое распознавание временно недоступно. Напишите сообщение текстом.");
+                setAudioError("Голосовое распознавание временно недоступно. Напишите сообщение текстом.");
               }
             }
           } else {
@@ -583,15 +552,19 @@ const Chat = () => {
       setTtsStatus("thinking");
       console.log('[Chat TTS] Starting speech synthesis');
 
-      // Get audio buffer from TTS
+      // Get audio buffer from backend (с fallback системой)
       console.log('[Chat TTS] Requesting TTS synthesis...');
-      const audioBuffer = await psychologistAI.synthesizeSpeech(text);
-      console.log('[Chat TTS] Received audio buffer, size:', audioBuffer.byteLength);
+      const audioResult = await audioApi.synthesizeSpeech(text, {
+        model: 'silero_ru',
+        voice: 'eugene',
+        speed: 1.0,
+        emotion: 'neutral'
+      });
+      console.log('[Chat TTS] Received audio buffer, size:', audioResult.buffer.byteLength, 'type:', audioResult.type);
 
       // Create blob from array buffer with correct MIME type
-      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-      const mimeType = isIOS ? 'audio/wav' : 'audio/mpeg';
-      const blob = new Blob([audioBuffer], { type: mimeType });
+      // Может быть WAV (Universal TTS) или MP3 (OpenAI TTS fallback)
+      const blob = new Blob([audioResult.buffer], { type: audioResult.type });
       const url = URL.createObjectURL(blob);
 
       console.log('[Chat TTS] Created audio URL:', url);
@@ -614,6 +587,9 @@ const Chat = () => {
         // Try fallback approach for iOS
         handleIOSAudioError(messageId, text);
       };
+
+      // Detect iOS for special handling
+      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
 
       // iOS specific handling - check if we need user interaction
       if (isIOS) {
@@ -642,10 +618,10 @@ const Chat = () => {
         }
       } else {
         // Non-iOS devices
-      console.log('[Chat TTS] Starting playback...');
-      await audio.play();
-      setTtsStatus("speaking");
-      console.log('[Chat TTS] Playback started successfully');
+        console.log('[Chat TTS] Starting playback...');
+        await audio.play();
+        setTtsStatus("speaking");
+        console.log('[Chat TTS] Playback started successfully');
       }
 
     } catch (error) {
@@ -655,40 +631,42 @@ const Chat = () => {
     }
   };
 
-  // Fallback function for iOS audio issues
+  // Fallback function for TTS issues - uses Web Speech API as backup
   const handleIOSAudioError = async (messageId: string, text: string) => {
-    console.log('[Chat TTS] Attempting iOS fallback for audio playback');
+    console.log('[Chat TTS] Attempting fallback TTS method');
 
     try {
-      // Try with WAV format instead of MP3 for iOS
-      const audioBuffer = await psychologistAI.synthesizeSpeech(text, {
-        response_format: 'wav' // Try WAV format for iOS
-      });
+      // Try Web Speech API as fallback
+      if ('speechSynthesis' in window) {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = 'ru-RU';
+        utterance.rate = 0.8; // Slower for better understanding
 
-      const blob = new Blob([audioBuffer], { type: 'audio/wav' });
-      const url = URL.createObjectURL(blob);
+        utterance.onstart = () => {
+          console.log('[Chat TTS] Fallback speech started');
+          setTtsStatus("speaking");
+        };
 
-      const audio = new Audio(url);
-      chatAudioRef.current = audio;
-      chatAudioUrlRef.current = url;
-      audio.volume = 1.0;
+        utterance.onend = () => {
+          console.log('[Chat TTS] Fallback speech ended');
+          stopSpeaking();
+        };
 
-      audio.onended = () => {
-        console.log('[Chat TTS] WAV playback ended');
+        utterance.onerror = (event) => {
+          console.error('[Chat TTS] Fallback speech failed:', event);
+          stopSpeaking();
+        };
+
+        speechSynthesis.speak(utterance);
+        chatAudioRef.current = utterance;
+        console.log('[Chat TTS] Fallback speech synthesis started');
+      } else {
+        console.error('[Chat TTS] Web Speech API not available');
         stopSpeaking();
-      };
-
-      audio.onerror = (e) => {
-        console.error('[Chat TTS] WAV playback also failed:', e);
-        stopSpeaking();
-      };
-
-      await audio.play();
-      setTtsStatus("speaking");
-      console.log('[Chat TTS] WAV playback started successfully');
+      }
 
     } catch (fallbackError) {
-      console.error('[Chat TTS] iOS fallback also failed:', fallbackError);
+      console.error('[Chat TTS] Fallback TTS failed:', fallbackError);
       stopSpeaking();
     }
   };
@@ -713,6 +691,18 @@ const Chat = () => {
 
       <div className="pt-16 px-4">
         <div className="w-full max-w-5xl mx-auto">
+          {/* Header with New Chat button */}
+          <div className="flex items-center justify-end mb-6">
+            <Button
+              onClick={handleNewChat}
+              variant="outline"
+              className="flex items-center gap-2"
+            >
+              <Plus className="w-4 h-4" />
+              Новый чат
+            </Button>
+          </div>
+
           <Card className="bg-card border-0 shadow-none animate-scale-in rounded-3xl">
             <div className="min-h-[calc(100vh-8rem)] flex flex-col">
               {/* Messages Area */}
@@ -728,7 +718,7 @@ const Chat = () => {
                   <div className="flex items-center justify-center h-full">
                     <div className="text-center">
                       <div className="w-12 h-12 mx-auto mb-4 rounded-full bg-hero-gradient" />
-                      <p className="text-muted-foreground">Начните разговор с ИИ-психологом</p>
+                      <p className="text-muted-foreground">Начните разговор</p>
                     </div>
                   </div>
                 ) : (
@@ -748,7 +738,7 @@ const Chat = () => {
                           <div className="flex-1">
                             <p className="text-sm md:text-base leading-relaxed">{message.text}</p>
                             <span className="text-xs opacity-70 mt-2 block">
-                              {new Date(message.timestamp).toLocaleTimeString("ru-RU", {
+                              {message.timestamp.toLocaleTimeString("ru-RU", {
                                 hour: "2-digit",
                                 minute: "2-digit",
                               })}
@@ -801,9 +791,6 @@ const Chat = () => {
 
               {/* Input Area */}
               <div className="border-t border-border p-4 md:p-6">
-                {billingError && (
-                  <div className="text-sm text-destructive mb-2">{billingError}</div>
-                )}
                 <div className="flex gap-2">
                   <Input
                     value={inputValue}
@@ -843,9 +830,8 @@ const Chat = () => {
                     )}
                   </Button>
                 </div>
-                {(billingCostPreview || isRecording || isProcessingAudio || audioError) && (
+                {(isRecording || isProcessingAudio || audioError) && (
                   <div className="mt-3 text-xs text-muted-foreground flex items-center gap-2">
-                    {billingCostPreview && <span className="text-green-600 font-medium">{billingCostPreview}</span>}
                     {isRecording && <span className="text-red-500 font-medium">Идёт запись...</span>}
                     {isProcessingAudio && <span>Обрабатываю голосовое сообщение...</span>}
                     {audioError && <span className="text-destructive">{audioError}</span>}

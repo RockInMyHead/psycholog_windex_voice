@@ -1,0 +1,14 @@
+[Unit]
+Description=Windexs-Психолог SQLite Backup Service
+After=network.target
+Wants=zen-mind-mate-backup.timer
+
+[Service]
+Type=oneshot
+User=zenmindmate
+WorkingDirectory=/opt/windexs-psycholog
+Environment=SQLITE_PATH=/opt/windexs-psycholog/data/app.db
+Environment=BACKUP_DIR=/opt/windexs-psycholog/backups
+ExecStart=/opt/zen-mind-mate/scripts/backup_sqlite.sh
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,39 @@
+version: '3.8'
+
+services:
+  windexs-psycholog:
+    build: .
+    ports:
+      - "1033:1033"
+      - "5173:5173"
+    environment:
+      - NODE_ENV=production
+      - SQLITE_PATH=/app/data/app.db
+      - PORT=1033
+      # Add other environment variables...
+    volumes:
+      # Persistent database storage
+      - ./data:/app/data
+      # Backups directory (optional, for local development)
+      - ./backups:/app/backups
+    restart: unless-stopped
+    # Single instance constraint for SQLite
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  # Future: Add separate read replica service if needed
+  # windexs-psycholog-reader:
+  #   build: .
+  #   ports:
+  #     - "1034:1033"
+  #   environment:
+  #     - NODE_ENV=production
+  #     - SQLITE_PATH=/app/data/app.db
+  #     - READ_ONLY=true
+  #   volumes:
+  #     - ./data:/app/data:ro  # Read-only mount
+  #   restart: unless-stopped
+  #   deploy:
+  #     replicas: 2  # Multiple read replicas OK

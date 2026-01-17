@@ -1,0 +1,907 @@
+openapi: 3.0.3
+info:
+  title: Windexs-Психолог API
+  version: 1.0.0
+  description: Psychological support platform API
+  contact:
+    name: Windexs-Психолог Team
+    email: support@zenmindmate.com
+
+servers:
+  - url: http://localhost:1033/api
+    description: Development server
+  - url: https://api.zenmindmate.com
+    description: Production server
+
+security:
+  - bearerAuth: []
+
+paths:
+  # Authentication
+  /auth/register:
+    post:
+      summary: Register new user
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, name, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: user@example.com
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                  example: John Doe
+                password:
+                  type: string
+                  minLength: 6
+                  maxLength: 128
+                  example: securepassword123
+      responses:
+        '201':
+          description: User registered successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                ok: true
+                data:
+                  id: "user_123456"
+                  email: "user@example.com"
+                  name: "John Doe"
+                  createdAt: "2024-01-01T00:00:00.000Z"
+        '409':
+          $ref: '#/components/responses/ConflictError'
+
+  /auth/login:
+    post:
+      summary: Login user
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Users
+  /users:
+    post:
+      summary: Create user
+      tags: [Users]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, name, password]
+              properties:
+                email: { type: string, format: email }
+                name: { type: string, minLength: 1, maxLength: 100 }
+                password: { type: string, minLength: 6, maxLength: 128 }
+      responses:
+        '201':
+          description: User created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /users/{userId}:
+    get:
+      summary: Get user by ID
+      tags: [Users]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: User data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+    put:
+      summary: Update user
+      tags: [Users]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                avatar: { type: string, format: uri }
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: User updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # User Profiles
+  /user-profiles/{userId}:
+    get:
+      summary: Get user profile
+      tags: [Profiles]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                ok: true
+                data:
+                  id: "profile_123"
+                  userId: "user_456"
+                  personalityTraits: "Introverted, analytical"
+                  communicationStyle: "Direct and concise"
+                  sessionCount: 15
+                  createdAt: "2024-01-01T00:00:00.000Z"
+                  updatedAt: "2024-01-15T10:30:00.000Z"
+    put:
+      summary: Update user profile
+      tags: [Profiles]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                personalityTraits: { type: string, maxLength: 500 }
+                communicationStyle: { type: string, maxLength: 500 }
+                currentConcerns: { type: string, maxLength: 1000 }
+                stressTriggers: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Profile updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /user-profiles/{userId}/increment-session:
+    post:
+      summary: Increment session count
+      tags: [Profiles]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Session count incremented
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /user-profiles/{userId}/emotional-state:
+    put:
+      summary: Update emotional state
+      tags: [Profiles]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emotionalState]
+              properties:
+                emotionalState:
+                  type: string
+                  enum: [calm, anxious, stressed, happy, neutral, excited, sad, angry]
+      responses:
+        '200':
+          description: Emotional state updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Quotes
+  /quotes:
+    get:
+      summary: List quotes
+      tags: [Quotes]
+      parameters:
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: List of quotes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      quotes:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            text: { type: string }
+                            author: { type: string }
+                            category: { type: string }
+                            createdAt: { type: string, format: date-time }
+
+  /quotes/{quoteId}/view:
+    post:
+      summary: Mark quote as viewed
+      tags: [Quotes]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Quote marked as viewed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /quotes/{quoteId}/toggle-like:
+    post:
+      summary: Toggle quote like
+      tags: [Quotes]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Like toggled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      quoteId: { type: string }
+                      liked: { type: boolean }
+                      viewedAt: { type: string, format: date-time }
+
+  /users/{userId}/quotes/liked:
+    get:
+      summary: Get user's liked quotes
+      tags: [Quotes]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: User's liked quotes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      quotes:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            text: { type: string }
+                            author: { type: string }
+                            category: { type: string }
+                            likedAt: { type: string, format: date-time }
+
+  # Meditations
+  /meditations:
+    post:
+      summary: Create meditation session
+      tags: [Meditations]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [meditationTitle, duration]
+              properties:
+                meditationTitle: { type: string, minLength: 1, maxLength: 200 }
+                duration: { type: integer, minimum: 1, maximum: 3600 }
+                rating: { type: integer, minimum: 1, maximum: 5 }
+                notes: { type: string, maxLength: 1000 }
+      responses:
+        '201':
+          description: Meditation session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /users/{userId}/meditations:
+    get:
+      summary: Get user meditation sessions
+      tags: [Meditations]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: User meditation sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      sessions:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            userId: { type: string }
+                            meditationTitle: { type: string }
+                            duration: { type: integer }
+                            completedAt: { type: string, format: date-time }
+                            rating: { type: integer }
+                            notes: { type: string }
+
+  /users/{userId}/meditations/stats:
+    get:
+      summary: Get user meditation statistics
+      tags: [Meditations]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Meditation statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Access Control
+  /users/{userId}/audio-access:
+    get:
+      summary: Check audio access
+      tags: [Access]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Audio access status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      allowed: { type: boolean }
+                      reason: { type: string }
+                      remaining: { type: integer }
+                      used: { type: integer }
+                      limit: { type: integer }
+
+  /users/{userId}/meditation-access:
+    get:
+      summary: Check meditation access
+      tags: [Access]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Meditation access status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Statistics
+  /users/{userId}/stats:
+    get:
+      summary: Get user statistics
+      tags: [Statistics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: User statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                ok: true
+                data:
+                  chat:
+                    totalSessions: 25
+                    totalMessages: 150
+                    lastActivity: "2024-01-15T10:30:00.000Z"
+                  audio:
+                    totalCalls: 8
+                    totalMinutes: 45
+                    lastCall: "2024-01-14T16:20:00.000Z"
+                  meditation:
+                    totalSessions: 12
+                    totalMinutes: 180
+                    avgRating: 4.2
+                    lastSession: "2024-01-13T09:15:00.000Z"
+                  quotes:
+                    totalViewed: 45
+                    totalLiked: 12
+                  wallet:
+                    balance: 850.50
+                    totalEarned: 1200.00
+                    totalSpent: 349.50
+                  streak: 7
+                  level: "intermediate"
+                  engagement: 78
+
+  # Wallet
+  /wallet/{userId}/balance:
+    get:
+      summary: Get wallet balance
+      tags: [Wallet]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Wallet balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /wallet/{userId}/transactions:
+    get:
+      summary: Get wallet transactions
+      tags: [Wallet]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: Wallet transactions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /wallet/debit:
+    post:
+      summary: Debit from wallet
+      tags: [Wallet]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, amount, description]
+              properties:
+                userId: { type: string, format: uuid }
+                amount: { type: integer, minimum: 1 }
+                description: { type: string, minLength: 1, maxLength: 200 }
+                idempotencyKey: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Amount debited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Chat
+  /chat/sessions:
+    post:
+      summary: Create chat session
+      tags: [Chat]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId: { type: string, format: uuid }
+                title: { type: string, maxLength: 200 }
+      responses:
+        '200':
+          description: Chat session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /chat/messages:
+    post:
+      summary: Send chat message
+      tags: [Chat]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, userId, content]
+              properties:
+                sessionId: { type: string, format: uuid }
+                userId: { type: string, format: uuid }
+                content: { type: string, minLength: 1, maxLength: 10000 }
+      responses:
+        '200':
+          description: Message processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Memory
+  /memory/{userId}/{type}:
+    get:
+      summary: Get user memory
+      tags: [Memory]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: type
+          in: path
+          required: true
+          schema: { type: string, enum: [voice, chat] }
+      responses:
+        '200':
+          description: User memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Audio
+  /audio/transcriptions:
+    post:
+      summary: Transcribe audio
+      tags: [Audio]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                language: { type: string, default: 'ru' }
+      responses:
+        '200':
+          description: Transcription result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /audio/speech:
+    post:
+      summary: Generate speech
+      tags: [Audio]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 4000 }
+                voice: { type: string, default: 'alloy' }
+                format: { type: string, enum: [mp3, wav, flac], default: 'mp3' }
+      responses:
+        '200':
+          description: Audio file
+          content:
+            audio/mpeg: {}
+
+  # Payments
+  /payments/create:
+    post:
+      summary: Create payment
+      tags: [Payments]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, plan]
+              properties:
+                userId: { type: string, format: uuid }
+                plan: { type: string, enum: [basic, premium] }
+                clientIdempotencyKey: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Payment created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  # Health checks
+  /health:
+    get:
+      summary: Health check
+      tags: [System]
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: OK
+
+  /ready:
+    get:
+      summary: Readiness check
+      tags: [System]
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: "ready" }
+                  timestamp: { type: string, format: date-time }
+
+components:
+  schemas:
+    SuccessResponse:
+      type: object
+      properties:
+        ok: { type: boolean, example: true }
+        data: { type: object }
+
+    Error:
+      type: object
+      properties:
+        ok: { type: boolean, example: false }
+        error:
+          type: object
+          properties:
+            code: { type: string, example: "VALIDATION_ERROR" }
+            message: { type: string, example: "Validation failed" }
+            details: { type: object }
+
+  responses:
+    UnauthorizedError:
+      description: Authentication required
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            ok: false
+            error:
+              code: "UNAUTHORIZED"
+              message: "Требуется авторизация"
+
+    ForbiddenError:
+      description: Access denied
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            ok: false
+            error:
+              code: "FORBIDDEN"
+              message: "Доступ запрещен"
+
+    NotFoundError:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            ok: false
+            error:
+              code: "NOT_FOUND"
+              message: "Ресурс не найден"
+
+    ValidationError:
+      description: Invalid input data
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            ok: false
+            error:
+              code: "VALIDATION_ERROR"
+              message: "Некорректные входные данные"
+              details:
+                field: "email"
+                message: "must be valid email"
+
+    ConflictError:
+      description: Resource conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            ok: false
+            error:
+              code: "USER_EMAIL_EXISTS"
+              message: "Пользователь с таким email уже существует"
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

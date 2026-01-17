@@ -46,25 +46,40 @@ const Quotes = () => {
       setUser(userData);
 
       // Load quotes
-      const quotesData = await quoteApi.getAllQuotes();
+      const quotesResponse = await quoteApi.getAllQuotes();
+      // Extract quotes array from response
+      const quotesData = quotesResponse?.quotes || [];
       // Filter out quotes with invalid IDs
-      const validQuotes = quotesData.filter(quote => quote.id && typeof quote.id === 'string');
+      const validQuotes = Array.isArray(quotesData) ? quotesData.filter(quote => quote.id && typeof quote.id === 'string') : [];
       console.log('Loaded quotes:', validQuotes.length, 'valid out of', quotesData.length, 'total');
       setQuotes(validQuotes);
 
       // Load user's quote views
-      const views = await quoteApi.getUserQuoteViews(userData.id, 50);
+      const viewsResponse = await quoteApi.getUserQuoteViews(userData.id, 50);
+      const viewsData = Array.isArray(viewsResponse) ? viewsResponse : (viewsResponse?.quotes || []);
       const viewsMap = new Map<string, boolean>();
-      views.forEach(view => {
-        viewsMap.set(view.quote.id, view.view.liked === 1);
+      viewsData.forEach((view: any) => {
+        if (view.quote && view.quote.id) {
+          viewsMap.set(view.quote.id, view.view?.liked === 1);
+        }
       });
       setUserQuoteViews(viewsMap);
 
       // Load liked quotes
-      const liked = await quoteApi.getUserLikedQuotes(userData.id, 50);
-      const validLikedQuotes = liked
-        .map(item => item.quote)
-        .filter(quote => quote.id && typeof quote.id === 'string');
+      const likedResponse = await quoteApi.getUserLikedQuotes(userData.id, 50);
+      console.log('[DEBUG] likedResponse raw:', likedResponse);
+      const likedData = Array.isArray(likedResponse) ? likedResponse : (likedResponse?.data?.quotes || likedResponse?.data || likedResponse || []);
+      console.log('[DEBUG] likedData processed:', likedData);
+      const validLikedQuotes = likedData
+        .map((item: any) => {
+          console.log('[DEBUG] Processing liked item:', item);
+          return item.quote || item;
+        })
+        .filter((quote: any) => {
+          console.log('[DEBUG] Filtering liked quote:', quote);
+          return quote && quote.id && typeof quote.id === 'string';
+        });
+      console.log('[DEBUG] validLikedQuotes final:', validLikedQuotes);
       setLikedQuotes(validLikedQuotes);
 
     } catch (error) {
@@ -75,14 +90,17 @@ const Quotes = () => {
   };
 
   const handleQuoteClick = async (quoteId: string) => {
+    console.log('[FRONTEND] handleQuoteClick called:', { quoteId, userId: user?.id, user: user });
     if (!user || !quoteId) {
       console.error('Invalid user or quoteId:', { user: !!user, quoteId });
       return;
     }
 
     try {
+      console.log('[FRONTEND] Calling quoteApi.toggleQuoteLike with:', { userId: user.id, quoteId });
       // Toggle like status using the new service method
       await quoteApi.toggleQuoteLike(user.id, quoteId);
+      console.log('[FRONTEND] quoteApi.toggleQuoteLike completed successfully');
 
       // Update local state
       const currentlyLiked = userQuoteViews.get(quoteId) || false;

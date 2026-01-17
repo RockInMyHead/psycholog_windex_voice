@@ -4,13 +4,17 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Phone, PhoneOff, Mic, MicOff, Square, Bug, X } from "lucide-react";
 import Navigation from "@/components/Navigation";
-import { userApi, audioCallApi, walletApi } from "@/services/api";
+import { userApi, audioCallApi, walletApi, subscriptionApi } from "@/services/api";
 import { useAuth } from "@/contexts/AuthContext";
 
 // Hooks
 import { useTTS } from "@/hooks/useTTS";
 import { useLLM } from "@/hooks/useLLM";
 import { useTranscription } from "@/hooks/useTranscription";
+import { useVoiceAPI, VoiceEvent } from "@/hooks/useVoiceAPI";
+
+// Utils
+import { PCMEncoder, PCMDecoder } from "@/utils/audioUtils";
 
 interface User {
   id: string;
@@ -135,7 +139,9 @@ const AudioCall = () => {
   const [error, setError] = useState<string | null>(null);
   const [callDuration, setCallDuration] = useState(0);
   const isCallActiveRef = useRef(false);
+  const isAssistantTTSActiveRef = useRef(false);
   const lastUserMessageRef = useRef<string>("");
+  const lastFinalUtteranceRef = useRef<string>("");
 
   // Debug Logs State
   const [debugLogs, setDebugLogs] = useState<string[]>([]);
@@ -151,6 +157,18 @@ const AudioCall = () => {
   const [markStatus, setMarkStatus] = useState<string>('Готов к разговору');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const callTimerRef = useRef<number | null>(null);
+
+  // Voice API State (новый режим работы)
+  const [useVoiceAPIMode, setUseVoiceAPIMode] = useState(true); // По умолчанию используем новый Voice API
+  const voiceAPI = useVoiceAPI();
+  const pcmEncoderRef = useRef<PCMEncoder | null>(null);
+  const pcmDecoderRef = useRef<PCMDecoder | null>(null);
+
+  // External TTS API (`/voice-ask`) recording state
+  const [isExternalRecording, setIsExternalRecording] = useState(false);
+  const [isExternalProcessing, setIsExternalProcessing] = useState(false);
+  const externalRecorderRef = useRef<MediaRecorder | null>(null);
+  const externalChunksRef = useRef<Blob[]>([]);
 
   // Debug logging functions
   const addDebugLog = useCallback((message: string) => {
@@ -196,20 +214,58 @@ const AudioCall = () => {
   // Общий ref для статуса "Ассистент говорит"
   const isAssistantSpeakingRef = useRef(false);
 
-  // 1. TTS Service (Speech Synthesis) - Инициализируем ПЕРВЫМ, чтобы функции были доступны
+  // 1. TTS Service (Speech Synthesis)
   const {
-    speak,
     stop: stopTTS,
     resetDeduplication,
+    // Оставляем эти переменные только для UI статуса, если нужно
     isPlaying: isTTSPlaying,
     isSynthesizing: isTTSSynthesizing,
     isPlayingRef: isTTSPlayingRef,
     isSynthesizingRef: isTTSSynthesizingRef
   } = useTTS({
-    onPlaybackStatusChange: (isActive) => {
-      // Этот callback будет обновлен через useEffect ниже
-    }
+    onPlaybackStatusChange: (isActive) => {}
   });
+
+  // Создаем новый speak, который использует ТОЛЬКО внешний API
+  const speak = useCallback(async (text: string) => {
+    if (!text) return;
+
+    // В VoiceAPI режиме не используем внешний TTS - голос приходит по WebSocket
+    if (useVoiceAPIMode) {
+      // В VoiceAPI режиме TTS не нужен - голос приходит по WS
+      return;
+    }
+
+    try {
+
+      const response = await fetch('http://176.109.109.217/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: text,
+          profile: 'psychologist'
+        })
+      });
+
+      if (!response.ok) throw new Error(`Ошибка сервера: ${response.status}`);
+      
+      const result = await response.json();
+      if (result.audio_url) {
+        const baseUrl = 'http://176.109.109.217';
+        const url = result.audio_url.startsWith('http') ? result.audio_url : `${baseUrl}${result.audio_url}`;
+        
+        const audio = new Audio(url);
+        
+        setMarkStatus('Говорю');
+        await audio.play();
+        audio.onended = () => setMarkStatus('Слушаю');
+      }
+    } catch (err: any) {
+      console.error('[TTS] Error:', err);
+      setError(`Ошибка озвучки: ${err.message}`);
+    }
+  }, [addDebugLog]);
 
   // 2. LLM Service (Logic)
   const {
@@ -223,8 +279,8 @@ const AudioCall = () => {
     userId: user?.id,
     callId: currentCallId,
     onResponseGenerated: async (text) => {
-      // Log AI response for debugging
-      addDebugLog(`[AI] 🎭 Марк ответил: "${text}"`);
+      // В VoiceAPI режиме LLM и TTS на фронте ВЫКЛЮЧЕНЫ
+      if (useVoiceAPIMode) return;
 
       // Update conversation memory after AI response
       if (lastUserMessageRef.current) {
@@ -237,51 +293,233 @@ const AudioCall = () => {
     onError: (err) => setError(err)
   });
 
-  // Stable callbacks to prevent useTranscription hook re-initialization
-  const handleTranscriptionComplete = useCallback(async (text: string, source: 'browser' | 'openai' | 'manual') => {
-    const transcribeId = Date.now();
-    console.log(`[AudioCall] onTranscriptionComplete (ID: ${transcribeId}) called with: "${text}" from ${source}`);
+  // --- External TTS API integration (/voice-ask) ---
 
-    // Log user transcription for debugging
-    addDebugLog(`[User] 🎤 Пользователь сказал: "${text}" (${source})`);
+  // Конвертация WebM в WAV для совместимости с сервером
+  const convertWebMToWAV = useCallback(async (webmBlob: Blob): Promise<Blob> => {
+    try {
+      addDebugLog('[AudioConvert] 🔄 Конвертация WebM → WAV...');
 
-    if (!text) return;
+      // Создаем AudioContext
+      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
 
-    // Ignore transcription if microphone is muted
-    if (isMuted) {
-      console.log(`[AudioCall] Ignoring transcription - microphone is muted`);
+      // Преобразуем blob в ArrayBuffer
+      const arrayBuffer = await webmBlob.arrayBuffer();
+
+      // Декодируем аудио
+      const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+
+      // Конвертируем в WAV
+      const wavBuffer = audioBufferToWav(audioBuffer);
+
+      // Создаем новый blob
+      const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+
+      return wavBlob;
+    } catch (error) {
+      // Возвращаем оригинальный blob как fallback
+      return webmBlob;
+    }
+  }, [addDebugLog]);
+
+  // Функция конвертации AudioBuffer в WAV
+  function audioBufferToWav(buffer: AudioBuffer): ArrayBuffer {
+    const length = buffer.length;
+    const numberOfChannels = buffer.numberOfChannels;
+    const sampleRate = buffer.sampleRate;
+    const bitsPerSample = 16;
+    const bytesPerSample = bitsPerSample / 8;
+    const blockAlign = numberOfChannels * bytesPerSample;
+    const byteRate = sampleRate * blockAlign;
+    const dataSize = length * blockAlign;
+    const bufferSize = 44 + dataSize;
+
+    const arrayBuffer = new ArrayBuffer(bufferSize);
+    const view = new DataView(arrayBuffer);
+
+    // WAV header
+    const writeString = (offset: number, string: string) => {
+      for (let i = 0; i < string.length; i++) {
+        view.setUint8(offset + i, string.charCodeAt(i));
+      }
+    };
+
+    writeString(0, 'RIFF');
+    view.setUint32(4, bufferSize - 8, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numberOfChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    writeString(36, 'data');
+    view.setUint32(40, dataSize, true);
+
+    // Конвертируем float данные в 16-bit PCM
+    let offset = 44;
+    for (let i = 0; i < length; i++) {
+      for (let channel = 0; channel < numberOfChannels; channel++) {
+        const sample = Math.max(-1, Math.min(1, buffer.getChannelData(channel)[i]));
+        view.setInt16(offset, sample * 0x7FFF, true);
+        offset += 2;
+      }
+    }
+
+    return arrayBuffer;
+  }
+
+  const sendToExternalPsychologist = useCallback(async (audioBlob: Blob) => {
+    // В VoiceAPI режиме НЕ используем legacy VoiceAsk UI
+    // Аудио логика остается активной - это только UI ограничение
+    if (useVoiceAPIMode) {
+      console.log("[VoiceAsk] UI disabled in realtime mode (audio remains active)");
       return;
     }
 
     try {
-    // Save user message for memory update
-    lastUserMessageRef.current = text;
+      setIsExternalProcessing(true);
 
-    // Stop TTS if user interrupted (handled by hook, but good to ensure)
-    if (source !== 'manual') stopTTS();
+      // Конвертируем WebM в WAV для совместимости с сервером
+      const wavBlob = await convertWebMToWAV(audioBlob);
 
-    // Reset TTS deduplication for new user input
+      const formData = new FormData();
+      formData.append('profile', 'psychologist');
+      formData.append('audio_file', wavBlob, 'user_audio.wav');
+
+      const response = await fetch('http://176.109.109.217/voice-ask', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`HTTP ${response.status}: ${response.statusText} ${text}`);
+      }
+
+      const result = await response.json();
+
+      if (result.transcribed_text) {
+        addToConversation('user', result.transcribed_text);
+      }
+
+      if (result.answer_text) {
+        addToConversation('assistant', result.answer_text);
+      }
+
+      // Проигрываем аудио-ответ
+      if (result.audio_url) {
+        try {
+          const baseUrl = 'http://176.109.109.217';
+          const url: string =
+            typeof result.audio_url === 'string' && result.audio_url.startsWith('http')
+              ? result.audio_url
+              : `${baseUrl}${result.audio_url}`;
+
+          const audio = new Audio(url);
+          await audio.play();
+        } catch (playErr) {
+          console.error('[VoiceAsk] Audio playback error:', playErr);
+        }
+      }
+    } catch (err: any) {
+      console.error('[VoiceAsk] API error:', err);
+      setError('Ошибка голосового сервера. Проверьте соединение.');
+    } finally {
+      setIsExternalProcessing(false);
+    }
+  }, [addDebugLog, addToConversation, convertWebMToWAV]);
+
+  const stopExternalRecording = useCallback(() => {
+    const recorder = externalRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    setIsExternalRecording(false);
+  }, []);
+
+  const startExternalRecording = useCallback(async () => {
+    // В VoiceAPI режиме НЕ стартуем legacy VoiceAsk UI
+    // Аудио логика остается активной - это только UI ограничение
+    if (useVoiceAPIMode) {
+      console.log("[VoiceAsk] UI disabled in realtime mode (audio remains active)");
+      return;
+    }
+
+    try {
+      if (!isCallActive) {
+        setError('Сначала начните звонок, затем задайте голосовой вопрос.');
+        return;
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mediaRecorder = new MediaRecorder(stream);
+
+      externalChunksRef.current = [];
+
+      mediaRecorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          externalChunksRef.current.push(event.data);
+        }
+      };
+
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+
+        const blob = new Blob(externalChunksRef.current, { type: 'audio/wav' });
+
+        if (blob.size > 0) {
+          await sendToExternalPsychologist(blob);
+        }
+      };
+
+      externalRecorderRef.current = mediaRecorder;
+      mediaRecorder.start();
+      setIsExternalRecording(true);
+    } catch (err: any) {
+      console.error('[VoiceAsk] Recording failed:', err);
+      setError('Не удалось получить доступ к микрофону для голосового вопроса.');
+    }
+  }, [addDebugLog, isCallActive, sendToExternalPsychologist]);
+
+
+  // Stable callbacks to prevent useTranscription hook re-initialization
+  const handleTranscriptionComplete = useCallback(async (text: string, source: 'browser' | 'openai' | 'manual', audioBlob?: Blob) => {
+    // В VoiceAPI режиме НЕ обрабатываем транскрибирование через legacy pipeline
+    if (useVoiceAPIMode) {
+      return;
+    }
+
+    if (!text && !audioBlob) return;
+
+    // Ignore transcription if microphone is muted
+    if (isMuted) {
+      return;
+    }
+
+    try {
+      // Stop TTS if user interrupted
+      stopTTS();
     resetDeduplication();
 
-    console.log(`[AudioCall] About to call processUserMessage (ID: ${transcribeId})`);
+      // ПРИОРИТЕТ: Используем внешний TTS API (/voice-ask), если есть аудио-болб
+      if (audioBlob || (source === 'openai' && audioBlob)) {
+        await sendToExternalPsychologist(audioBlob || new Blob([], { type: 'audio/wav' }));
+        return;
+      }
 
-    await processUserMessage(text);
-    console.log(`[AudioCall] processUserMessage completed (ID: ${transcribeId})`);
     } catch (error) {
-      console.error(`[AudioCall] Error in handleTranscriptionComplete:`, error);
-      addDebugLog(`[Error] Transcription processing failed: ${error}`);
-
-      // Show generic error message (iOS-specific handling is in the hooks)
-      setError("Ошибка обработки речи. Попробуйте перезагрузить страницу.");
+      console.error(`[AudioCall] Transcription error:`, error);
+      setError("Ошибка обработки голоса. Попробуйте еще раз.");
     }
-  }, [isMuted, addDebugLog, stopTTS, resetDeduplication, processUserMessage]);
+  }, [isMuted, addDebugLog, stopTTS, resetDeduplication, sendToExternalPsychologist]);
 
   const handleInterruption = useCallback(() => {
-    addDebugLog(`[AudioCall] 🎤 Voice interruption detected - stopping TTS and resuming listening`);
     stopTTS();
-    // Reset TTS deduplication for new user input after interruption
     resetDeduplication();
-  }, [addDebugLog, stopTTS, resetDeduplication]);
+  }, [stopTTS, resetDeduplication]);
 
   const handleSpeechStart = useCallback(() => {
      // Optional: UI indication
@@ -300,6 +538,7 @@ const AudioCall = () => {
     microphonePermissionStatus,
     forceOpenAI,
     isIOS,
+    transcriptionMode,
     pauseRecordingForTTS,
     resumeRecordingAfterTTS,
     stopRecognition,
@@ -311,8 +550,15 @@ const AudioCall = () => {
     onTranscriptionComplete: handleTranscriptionComplete,
     onInterruption: handleInterruption,
     onSpeechStart: handleSpeechStart,
-    onError: handleTranscriptionError
+    onError: handleTranscriptionError,
+    forceMediaRecorder: true
   });
+
+  // Принудительно включаем режим OpenAI (MediaRecorder) для Desktop,
+  // чтобы всегда получать Blob для /voice-ask
+  useEffect(() => {
+    // В VoiceAPI режиме не переключаемся на MediaRecorder
+  }, [isCallActive, transcriptionMode, useVoiceAPIMode]);
 
   // Update TTS playback status change handler with pauseRecordingForTTS/resumeRecordingAfterTTS
   const lastTTSStateRef = useRef<boolean>(false);
@@ -325,11 +571,9 @@ const AudioCall = () => {
       lastTTSStateRef.current = isCurrentlySpeaking;
 
       if (isCurrentlySpeaking) {
-        console.log('[TTS] TTS started, pausing recording');
         setMarkStatus('Говорю');
         pauseRecordingForTTS?.();
       } else {
-        console.log('[TTS] TTS ended, resuming recording');
         setMarkStatus('Слушаю');
         if (isCallActiveRef.current) {
           resumeRecordingAfterTTS?.();
@@ -410,12 +654,28 @@ const AudioCall = () => {
     setError(null);
 
     // iOS-specific safety check
-    if (isIOS) {
-      console.log(`[iOS] Starting call on iOS device`);
-      addDebugLog(`[iOS] Инициализация звонка на iOS`);
-    }
+    // iOS specific initialization
 
     try {
+      // Check audio access (subscription/limits)
+      const accessCheck = await subscriptionApi.checkAudioAccess(user?.id);
+      if (!accessCheck.allowed) {
+        setError(accessCheck.reason === 'no_subscription'
+          ? "Требуется активная подписка для голосовых звонков."
+          : accessCheck.reason === 'subscription_inactive'
+          ? "Ваша подписка не активна."
+          : accessCheck.reason === 'subscription_expired'
+          ? "Срок действия подписки истёк."
+          : accessCheck.reason === 'limit_exceeded'
+          ? "Превышен лимит голосовых сессий."
+          : "Доступ к голосовым звонкам ограничен."
+        );
+        if (accessCheck.reason === 'no_subscription' || accessCheck.reason === 'subscription_expired') {
+          navigate('/subscription');
+        }
+        return;
+      }
+
       // Check wallet balance (at least 1 minute)
       const wallet = await walletApi.getWallet(user?.id);
       setWalletBalance(wallet?.balance);
@@ -441,8 +701,14 @@ const AudioCall = () => {
         return;
       }
 
-      // Initialize Audio/Recognition
+      // Выбор режима работы
+      if (useVoiceAPIMode) {
+        // Новый Voice API режим
+        await startVoiceAPISession();
+      } else {
+        // Старый режим (OpenAI + HTTP)
       await initializeRecognition();
+      }
       
       // UI Updates
       setIsCallActive(true);
@@ -456,17 +722,13 @@ const AudioCall = () => {
 
          // iOS-specific delay before TTS
          if (isIOS) {
-           console.log(`[iOS] Adding delay before initial greeting TTS`);
            await new Promise(resolve => setTimeout(resolve, 500));
          }
 
          try {
          await speak(greeting);
          } catch (error) {
-           console.error(`[iOS] Initial greeting TTS failed:`, error);
-           if (isIOS) {
-             addDebugLog(`[iOS] TTS не работает. Проверьте настройки звука.`);
-           }
+          console.error(`[TTS] Initial greeting failed:`, error);
          }
       }, 1000);
 
@@ -475,7 +737,7 @@ const AudioCall = () => {
         setCallDuration(prev => prev + 1);
       }, 1000);
 
-    } catch (err: unknown) {
+    } catch (err: any) {
       console.error("Start call error:", err);
       setError(err.message || "Не удалось начать звонок");
       cleanupRecognition(false); // Don't reset microphone state on start error
@@ -485,37 +747,253 @@ const AudioCall = () => {
     }
   };
 
-  const endCall = async () => {
-    console.log('[AudioCall] 🛑 Ending call - stopping all processes');
+  // Voice API Session Management
+  const startVoiceAPISession = async () => {
+    try {
+      // Активируем AudioContext перед началом сессии (важно для воспроизведения звука)
+      try {
+        const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+        if (audioContext.state === 'suspended') {
+          console.log('[VoiceAPI] 🎵 Activating AudioContext...');
+          await audioContext.resume();
+          console.log('[VoiceAPI] ✅ AudioContext activated, state:', audioContext.state);
+          addDebugLog('[VoiceAPI] ✅ AudioContext activated');
+        } else {
+          console.log('[VoiceAPI] 🎵 AudioContext already active, state:', audioContext.state);
+        }
+      } catch (audioErr) {
+        console.warn('[VoiceAPI] ⚠️ Failed to pre-activate AudioContext:', audioErr);
+        // Не критично, продолжаем
+      }
 
-    // Сразу помечаем, что звонок завершен, чтобы TTS не возобновлял запись
+      pcmEncoderRef.current = new PCMEncoder();
+      pcmDecoderRef.current = new PCMDecoder();
+
+      const session = await voiceAPI.createSession('psychologist');
+      console.log('[VoiceAPI] Session created:', session.id);
+      addDebugLog(`[VoiceAPI] ✅ Session created: ${session.id}`);
+
+      // Логируем параметры сессии
+      if (session.ws_url) {
+        console.log('[VoiceAPI] WS URL:', session.ws_url);
+        addDebugLog(`[VoiceAPI] WS URL: ${session.ws_url}`);
+      }
+
+      await voiceAPI.connect(session);
+      console.log('[VoiceAPI] WebSocket connected');
+      addDebugLog('[VoiceAPI] ✅ WebSocket connected');
+
+      voiceAPI.onEvent = handleVoiceAPIEvent;
+      await startPCMStreaming();
+
+      console.log('[VoiceAPI] Ready for conversation');
+      addDebugLog('[VoiceAPI] ✅ Ready for conversation');
+    } catch (error: any) {
+      // Улучшенная обработка ошибок - извлекаем читаемое сообщение
+      const normalizeErrorMessage = (err: unknown): string => {
+        if (typeof err === 'string') return err;
+
+        if (err instanceof Error) return err.message;
+
+        if (typeof err === 'object' && err !== null) {
+          if ('message' in err && typeof (err as any).message === 'string') {
+            return (err as any).message;
+          }
+          if ('error' in err && typeof (err as any).error === 'string') {
+            return (err as any).error;
+          }
+          if ('error' in err && typeof (err as any).error === 'object' && (err as any).error?.message) {
+            return (err as any).error.message;
+          }
+        }
+
+        return 'Failed to start voice session';
+      };
+
+      const errorMessage = normalizeErrorMessage(error);
+      
+      console.error('[VoiceAPI] Session start failed:', {
+        error: errorMessage,
+        originalError: error,
+        stack: error?.stack
+      });
+      
+      addDebugLog(`[VoiceAPI] ❌ Session start failed: ${errorMessage}`);
+      
+      // Cleanup микрофона при ошибке
+      if (pcmEncoderRef.current) {
+        try {
+          pcmEncoderRef.current.dispose();
+          pcmEncoderRef.current = null;
+        } catch (cleanupError) {
+          console.error('[VoiceAPI] Cleanup error:', cleanupError);
+        }
+      }
+      
+      // User-friendly сообщение
+      const userMessage = errorMessage.includes('connection') || errorMessage.includes('timeout')
+        ? 'Не удалось подключиться к голосовому серверу. Проверьте интернет-соединение.'
+        : errorMessage.includes('Voice API')
+        ? 'Ошибка голосового сервера. Попробуйте позже.'
+        : 'Не удалось начать голосовую сессию. Попробуйте еще раз.';
+      
+      setError(userMessage);
+      throw new Error(userMessage);
+    }
+  };
+
+  const startPCMStreaming = async () => {
+    try {
+      // Получаем доступ к микрофону
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          sampleRate: 16000,
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true
+        }
+      });
+
+      // Запускаем PCM кодирование
+      if (pcmEncoderRef.current) {
+        await pcmEncoderRef.current.startRecording(
+          stream,
+          { sampleRate: 16000, channels: 1, bitsPerSample: 16 },
+          (pcmData) => {
+            // Блокировка отправки PCM во время TTS (анти self-loop)
+            if (isAssistantTTSActiveRef.current) return;
+            // Отправляем PCM данные по WebSocket
+            voiceAPI.sendAudio(pcmData);
+          }
+        );
+      }
+
+    } catch (error: any) {
+      console.error('[VoiceAPI] PCM streaming failed:', error.message);
+      throw error;
+    }
+  };
+
+  const handleVoiceAPIEvent = (event: VoiceEvent) => {
+    console.log('[VoiceAPI] Event:', event.type, event.text || '');
+
+    switch (event.type) {
+      case 'partial':
+        // ❌ НИЧЕГО не сохраняем в диалог
+        return;
+
+      case 'final': {
+        const text = (event.text || "").trim();
+        if (!text) return;
+
+        // защита от дублей
+        if (text === lastFinalUtteranceRef.current) return;
+        lastFinalUtteranceRef.current = text;
+
+        addToConversation('user', text);
+        lastUserMessageRef.current = text;
+
+        setMarkStatus(`Вы сказали: ${text}`);
+        return;
+      }
+
+      case 'tts_start':
+        console.log('[VoiceAPI] 🎵 TTS_START received, setting isAssistantTTSActive = true');
+        isAssistantTTSActiveRef.current = true;
+        setMarkStatus('Говорю');
+        break;
+
+      case 'tts_end':
+        console.log('[VoiceAPI] 🎵 TTS_END received, setting isAssistantTTSActive = false');
+        isAssistantTTSActiveRef.current = false;
+        setMarkStatus('Слушаю');
+
+        // В VoiceAPI режиме делаем cleanup только после tts_end
+        if (useVoiceAPIMode && !isCallActiveRef.current) {
+          console.log('[VoiceAPI] 🔧 Doing cleanup after tts_end...');
+          stopTTS();
+          cleanupRecognition(true);
+          stopRecognition?.();
+          resetDeduplication?.();
+
+          // Cleanup PCM encoders/decoders
+          if (pcmEncoderRef.current) {
+            pcmEncoderRef.current.dispose();
+            pcmEncoderRef.current = null;
+          }
+          if (pcmDecoderRef.current) {
+            pcmDecoderRef.current.dispose();
+            pcmDecoderRef.current = null;
+          }
+        }
+        break;
+
+      case 'status':
+        if (event.text === 'connected') {
+          setMarkStatus('Соединение установлено');
+        } else if (event.text === 'disconnected') {
+          setMarkStatus('Соединение разорвано');
+        } else if (event.text === 'ready') {
+          setMarkStatus('Психолог готов к разговору');
+        }
+        break;
+
+      case 'error':
+        setError(`Voice API ошибка: ${event.text}`);
+        break;
+    }
+  };
+
+  const finishVoiceSession = async (): Promise<string> => {
+    const s = voiceAPI.currentSession;
+    if (!s?.id) return '';
+
+    const res = await fetch(`/api/voice-sessions/${encodeURIComponent(s.id)}/end`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ reason: 'user_hangup' }),
+    });
+
+    const payload = await res.json();
+    const summary = payload?.data?.summary;
+
+    return summary || '';
+  };
+
+  const endCall = async () => {
+    console.log('[AudioCall] Call ended');
+
     isCallActiveRef.current = false;
     setIsCallActive(false);
     setMarkStatus('Готов к разговору');
 
-    // Aggressive cleanup - stop everything
-    console.log('[AudioCall] Stopping TTS...');
     stopTTS();
+    cleanupRecognition(true);
+    stopRecognition?.();
+    resetDeduplication?.();
 
-    console.log('[AudioCall] Cleaning up recognition...');
-    cleanupRecognition(true); // Full cleanup when ending call
+    let summary = '';
+    // Voice API cleanup
+    if (useVoiceAPIMode) {
+      console.log('[VoiceAPI] Cleaning up Voice API session...');
+      summary = await finishVoiceSession(); // Сначала завершить сессию и получить summary
+      voiceAPI.disconnect();
 
-    // Additional cleanup for any remaining processes
-    console.log('[AudioCall] Explicitly stopping recognition...');
-    stopRecognition?.(); // Explicitly stop recognition
-    console.log('[AudioCall] Resetting TTS deduplication...');
-    resetDeduplication?.(); // Reset TTS deduplication
+      if (pcmEncoderRef.current) {
+        pcmEncoderRef.current.dispose();
+        pcmEncoderRef.current = null;
+      }
 
-    // Clear any pending TTS operations
-    if (isTTSPlayingRef.current || isTTSSynthesizingRef.current) {
-      console.log('[AudioCall] ⚠️ TTS still active during endCall - forcing stop');
+      if (pcmDecoderRef.current) {
+        pcmDecoderRef.current.dispose();
+        pcmDecoderRef.current = null;
+      }
     }
 
-    console.log('[AudioCall] 🎉 Call ended successfully');
-    
     if (currentCallId) {
       try {
-        await audioCallApi.endAudioCall(currentCallId, callDuration);
+        await audioCallApi.endAudioCall(currentCallId, callDuration, summary || undefined);
 
         // Charge per full minute (8 ₽/min)
         const minutes = Math.floor(callDuration / 60);
@@ -589,6 +1067,26 @@ const AudioCall = () => {
             <p className="text-muted-foreground">Голосовая сессия с ИИ-психологом</p>
           </div>
 
+          {/* Режим работы */}
+          <div className="mb-6 flex justify-center">
+            <div className="bg-card/50 backdrop-blur-sm rounded-lg p-4 border border-border">
+              <div className="flex items-center gap-4">
+                <label className="flex items-center gap-2 text-sm font-medium">
+                  <input
+                    type="checkbox"
+                    checked={useVoiceAPIMode}
+                    onChange={(e) => setUseVoiceAPIMode(e.target.checked)}
+                    className="rounded border-border"
+                  />
+                  Voice API (WebSocket)
+                </label>
+                <span className="text-muted-foreground text-xs">
+                  {useVoiceAPIMode ? '🎯 Новый режим' : '📡 Старый режим (HTTP)'}
+                </span>
+              </div>
+            </div>
+          </div>
+
           <Card className="bg-card-gradient border-2 border-border shadow-strong p-6 md:p-8 text-center animate-scale-in">
             {isInitializingCall ? (
               <div className="space-y-8">
@@ -614,7 +1112,7 @@ const AudioCall = () => {
                     </div>
                   )}
 
-                  {walletBalance !== null && (
+                  {typeof walletBalance === 'number' && (
                     <p className="mt-3 text-sm text-muted-foreground">
                       Баланс: {walletBalance.toFixed(2)}₽ • 1 мин = 8₽
                     </p>
@@ -679,6 +1177,25 @@ const AudioCall = () => {
                   >
                     <PhoneOff className="w-6 h-6" />
                   </Button>
+                </div>
+
+                {/* Кнопка голосового вопроса через внешний TTS API */}
+                <div className="mt-4 flex flex-col items-center gap-2">
+                  <Button
+                    onClick={isExternalRecording ? stopExternalRecording : startExternalRecording}
+                    size="sm"
+                    variant="outline"
+                    disabled={isExternalProcessing}
+                    className="flex items-center gap-2 text-xs"
+                  >
+                    {isExternalRecording ? <Square className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                    {isExternalRecording ? 'Остановить вопрос (TTS API)' : 'Спросить голосом (TTS API)'}
+                  </Button>
+                  {isExternalProcessing && (
+                    <p className="text-xs text-primary/80">
+                      Обработка ответа психолога...
+                    </p>
+                  )}
                 </div>
 
                 {/* Debug Logs Toggle */}

@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice API Integration Test</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .log { background: #f5f5f5; padding: 10px; margin: 10px 0; border-radius: 5px; }
+        .error { background: #ffe6e6; border-left: 4px solid #ff4444; }
+        .success { background: #e6ffe6; border-left: 4px solid #44ff44; }
+        button { padding: 10px 20px; margin: 5px; cursor: pointer; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <h1>Voice API Integration Test</h1>
+    
+    <div>
+        <h2>Step 1: Create Voice Session</h2>
+        <button id="createSessionBtn">Create Session</button>
+        <div id="sessionResult" class="log"></div>
+    </div>
+
+    <div>
+        <h2>Step 2: Connect WebSocket</h2>
+        <button id="connectBtn" disabled>Connect WebSocket</button>
+        <div id="wsResult" class="log"></div>
+    </div>
+
+    <div>
+        <h2>Step 3: Test Audio Streaming</h2>
+        <button id="startAudioBtn" disabled>Start Audio Stream</button>
+        <button id="stopAudioBtn" disabled>Stop Audio Stream</button>
+        <div id="audioResult" class="log"></div>
+    </div>
+
+    <script>
+        let sessionData = null;
+        let ws = null;
+        let audioStream = null;
+        let mediaRecorder = null;
+
+        const createSessionBtn = document.getElementById('createSessionBtn');
+        const connectBtn = document.getElementById('connectBtn');
+        const startAudioBtn = document.getElementById('startAudioBtn');
+        const stopAudioBtn = document.getElementById('stopAudioBtn');
+        const sessionResult = document.getElementById('sessionResult');
+        const wsResult = document.getElementById('wsResult');
+        const audioResult = document.getElementById('audioResult');
+
+        function log(element, message, type = '') {
+            element.innerHTML = `<div class="log ${type}">${new Date().toLocaleTimeString()}: ${message}</div>`;
+            console.log(message);
+        }
+
+        async function createSession() {
+            try {
+                log(sessionResult, 'Creating voice session...', 'success');
+                
+                const response = await fetch('http://localhost:3000/api/voice-sessions', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ agentId: 'psychologist' })
+                });
+
+                const data = await response.json();
+                
+                if (!response.ok || data.ok === false) {
+                    throw new Error(data.error || 'Failed to create session');
+                }
+
+                // Unwrap from API envelope
+                sessionData = data.data || data;
+                
+                log(sessionResult, 
+                    `✅ Session created!<br>
+                    ID: ${sessionData.id}<br>
+                    WS URL: ${sessionData.ws_url}<br>
+                    Token: ${sessionData.token ? 'Present' : 'Missing'}<br>
+                    Expires: ${sessionData.expires_at}`, 
+                    'success'
+                );
+                
+                createSessionBtn.disabled = true;
+                connectBtn.disabled = false;
+                
+            } catch (error) {
+                log(sessionResult, `❌ Failed to create session: ${error.message}`, 'error');
+            }
+        }
+
+        async function connectWebSocket() {
+            if (!sessionData || !sessionData.ws_url || !sessionData.token) {
+                log(wsResult, '❌ No session data or missing ws_url/token', 'error');
+                return;
+            }
+
+            try {
+                log(wsResult, 'Connecting to WebSocket...', 'success');
+                
+                const wsUrl = `${sessionData.ws_url}?token=${encodeURIComponent(sessionData.token)}`;
+                ws = new WebSocket(wsUrl);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    // Отправляем СТРОГО 16000 sample_rate для Voice API
+                    const cfg = { sample_rate: 16000, words: false };
+                    log(wsResult, `✅ WebSocket connected! Sending config:`, 'success');
+                    console.log('[Test] Sending config:', cfg);
+                    ws.send(JSON.stringify({ config: cfg }));
+                    
+                    connectBtn.disabled = true;
+                    startAudioBtn.disabled = false;
+                };
+
+                ws.onmessage = (event) => {
+                    if (typeof event.data === 'string') {
+                        try {
+                            const msg = JSON.parse(event.data);
+                            log(wsResult, `📨 Received: ${JSON.stringify(msg)}`, 'success');
+                            
+                            // Обработка разных форматов событий
+                            if (msg.event === 'ready') {
+                                log(wsResult, '🎉 Agent is ready for conversation!', 'success');
+                            } else if (msg.type === 'ready' || msg.ready) {
+                                log(wsResult, '🎉 Agent is ready for conversation (legacy format)!', 'success');
+                            } else if (msg.type === 'transcription' && msg.text) {
+                                log(wsResult, `💬 Transcription: "${msg.text}"`, 'success');
+                            } else if (msg.type === 'llm_delta' && msg.text) {
+                                log(wsResult, `🤖 LLM: "${msg.text}"`, 'success');
+                            }
+                        } catch (e) {
+                            log(wsResult, `📨 Text message: ${event.data}`, 'success');
+                        }
+                    } else {
+                        log(wsResult, `🔊 Received binary audio data: ${event.data.byteLength} bytes`, 'success');
+                        // Можно воспроизвести аудио
+                        try {
+                            const blob = new Blob([event.data], { type: 'audio/wav' });
+                            const audioUrl = URL.createObjectURL(blob);
+                            const audio = new Audio(audioUrl);
+                            audio.play();
+                            log(wsResult, '🔊 Playing received audio...', 'success');
+                        } catch (e) {
+                            log(wsResult, '❌ Failed to play audio', 'error');
+                        }
+                    }
+                };
+
+                ws.onclose = (event) => {
+                    log(wsResult, `🔌 WebSocket closed: ${event.code} ${event.reason}`, 'error');
+                    connectBtn.disabled = false;
+                    startAudioBtn.disabled = true;
+                    stopAudioBtn.disabled = true;
+                };
+
+                ws.onerror = (error) => {
+                    log(wsResult, `❌ WebSocket error: ${error}`, 'error');
+                };
+
+                // Timeout
+                setTimeout(() => {
+                    if (ws.readyState === WebSocket.CONNECTING) {
+                        log(wsResult, '⏰ Connection timeout', 'error');
+                        ws.close();
+                    }
+                }, 10000);
+
+            } catch (error) {
+                log(wsResult, `❌ Failed to connect: ${error.message}`, 'error');
+            }
+        }
+
+        async function startAudioStream() {
+            try {
+                log(audioResult, '🎤 Requesting microphone access...', 'success');
+                
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: {
+                        sampleRate: 16000,
+                        channelCount: 1,
+                        echoCancellation: true,
+                        noiseSuppression: true
+                    }
+                });
+                
+                audioStream = stream;
+                log(audioResult, '✅ Microphone access granted', 'success');
+                
+                // Create MediaRecorder
+                mediaRecorder = new MediaRecorder(stream, {
+                    mimeType: 'audio/webm;codecs=opus'
+                });
+                
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data.size > 0 && ws && ws.readyState === WebSocket.OPEN) {
+                        // Convert blob to ArrayBuffer and send
+                        event.data.arrayBuffer().then(buffer => {
+                            // Диагностика уровня громкости
+                            const i16 = new Int16Array(buffer);
+                            let sum = 0;
+                            for (let i = 0; i < Math.min(i16.length, 1000); i++) {
+                                sum += Math.abs(i16[i]);
+                            }
+                            const avgAbs = sum / Math.min(i16.length, 1000);
+                            log(audioResult, `📤 Sent ${buffer.byteLength} bytes, avgAbs: ${avgAbs.toFixed(2)}`, 'success');
+
+                            ws.send(buffer);
+                        });
+                    }
+                };
+                
+                // Start recording in chunks
+                mediaRecorder.start(100); // 100ms chunks
+                
+                startAudioBtn.disabled = true;
+                stopAudioBtn.disabled = false;
+                log(audioResult, '🎙️ Audio streaming started', 'success');
+                
+            } catch (error) {
+                log(audioResult, `❌ Failed to start audio stream: ${error.message}`, 'error');
+            }
+        }
+
+        function stopAudioStream() {
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                mediaRecorder.stop();
+                log(audioResult, '🛑 Audio streaming stopped', 'success');
+            }
+            
+            if (audioStream) {
+                audioStream.getTracks().forEach(track => track.stop());
+                audioStream = null;
+            }
+            
+            startAudioBtn.disabled = false;
+            stopAudioBtn.disabled = true;
+        }
+
+        createSessionBtn.addEventListener('click', createSession);
+        connectBtn.addEventListener('click', connectWebSocket);
+        startAudioBtn.addEventListener('click', startAudioStream);
+        stopAudioBtn.addEventListener('click', stopAudioStream);
+
+        log(sessionResult, 'Click "Create Session" to start the Voice API integration test.');
+    </script>
+</body>
+</html>

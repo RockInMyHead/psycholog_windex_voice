@@ -1,0 +1,8 @@
+{
+  "dialect": "sqlite",
+  "schema": "../../db/schema/index.ts",
+  "out": "./db/migrations",
+  "dbCredentials": {
+    "url": "../../data/app.db"
+  }
+}

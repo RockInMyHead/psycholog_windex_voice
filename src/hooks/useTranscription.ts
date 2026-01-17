@@ -8,11 +8,12 @@ import { useTTSEchoGuard } from './useTTSEchoGuard';
 import { useSTTTextProcessor } from './useSTTTextProcessor';
 
 interface UseTranscriptionProps {
-  onTranscriptionComplete: (text: string, source: 'browser' | 'openai' | 'manual') => void;
+  onTranscriptionComplete: (text: string, source: 'browser' | 'openai' | 'manual', audioBlob?: Blob) => void;
   onSpeechStart?: () => void;
   onInterruption?: () => void; // Called when user interrupts via voice
   isTTSActiveRef: React.MutableRefObject<boolean>; // To check if TTS is playing for echo cancellation
   onError?: (error: string) => void;
+  forceMediaRecorder?: boolean; // New prop to force blob capture
 }
 
 export const useTranscription = ({
@@ -21,6 +22,7 @@ export const useTranscription = ({
   onInterruption,
   isTTSActiveRef,
   onError,
+  forceMediaRecorder = true, // Default to true for your TTS API needs
   addDebugLog = console.log
 }: UseTranscriptionProps & { addDebugLog?: (message: string) => void }) => {
   // Device detection (synchronously initialized, never null)
@@ -105,7 +107,14 @@ export const useTranscription = ({
         // P0-3: Check if we should send this audio (синхронизируем с timerInterval)
         const expectedMs = timerInterval;
         if (finalBlob && finalBlob.size > 0 && await vad.shouldSendAudio(finalBlob, expectedMs)) {
-          addDebugLog(`[Timer] ✅ Sending blob (${finalBlob.size} bytes) for transcription`);
+          addDebugLog(`[Timer] ✅ Phrase detected (${finalBlob.size} bytes)`);
+          
+          if (forceMediaRecorder) {
+            // Для вашего TTS API нам НЕ НУЖНА транскрибация здесь, 
+            // так как /voice-ask сделает её сам. Просто отдаем болб.
+            onTranscriptionComplete("", 'external', finalBlob);
+          } else {
+            // Старый путь с OpenAI STT
           setTranscriptionStatus("Отправляю аудио на сервер...");
           const text = await openaiSTT.transcribeWithOpenAI(finalBlob);
 
@@ -114,7 +123,8 @@ export const useTranscription = ({
             if (normalized) {
               addDebugLog(`[Mobile] ✅ Transcribed: "${normalized}"`);
               vad.markSendTime(now);
-              onTranscriptionComplete(normalized, 'openai');
+                onTranscriptionComplete(normalized, 'openai', finalBlob);
+              }
             }
           }
           setTranscriptionStatus("");
@@ -265,11 +275,12 @@ export const useTranscription = ({
 
       // Choose transcription strategy
       const forceOpenAI = shouldForceOpenAI(deviceProfile);
-      
-      // P0-1: iOS всегда использует OpenAI для стабильности
-      const useOpenAI = deviceProfile.isIOS || forceOpenAI;
 
-      addDebugLog(`[Strategy] Device: ${deviceProfile.isIOS ? 'iOS' : deviceProfile.isAndroid ? 'Android' : 'Desktop'} | Using: ${useOpenAI ? 'OpenAI' : 'Browser'}`);
+      // P0-1: iOS всегда использует OpenAI для стабильности
+      // forceMediaRecorder=true заставляет использовать MediaRecorder даже на Desktop
+      const useOpenAI = deviceProfile.isIOS || forceOpenAI || forceMediaRecorder;
+
+      addDebugLog(`[Strategy] Device: ${deviceProfile.isIOS ? 'iOS' : deviceProfile.isAndroid ? 'Android' : 'Desktop'} | ForceMediaRecorder: ${forceMediaRecorder} | Using: ${useOpenAI ? 'OpenAI/MediaRecorder' : 'Browser'}`);
 
       if (useOpenAI) {
         // OpenAI mode: needs MediaRecorder
@@ -282,8 +293,8 @@ export const useTranscription = ({
         addDebugLog(`[Strategy] Started OpenAI mode with MediaRecorder`);
       } else {
         // Browser mode: НЕ запускаем MediaRecorder (избегаем конфликтов)
-        setTranscriptionMode('browser');
-        browserSTT.start();
+          setTranscriptionMode('browser');
+          browserSTT.start();
         addDebugLog(`[Strategy] Started Browser STT mode (no MediaRecorder)`);
       }
 

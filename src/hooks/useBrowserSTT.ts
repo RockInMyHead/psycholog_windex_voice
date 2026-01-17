@@ -213,15 +213,43 @@ export const useBrowserSTT = (
         }
       };
       recognition.onresult = (e: SpeechRecognitionEvent) => {
-        const result = e.results[e.resultIndex];
-        if (!result?.isFinal) return;
+        // Process all results, not just the one at resultIndex
+        let finalTranscript = "";
+        let interimTranscript = "";
 
-        const text = (result[0]?.transcript || "").trim();
-        if (!text || text === lastFinalRef.current) return;
+        for (let i = 0; i < e.results.length; i++) {
+          const result = e.results[i];
+          const transcript = result[0]?.transcript || "";
+          
+          if (result.isFinal) {
+            finalTranscript += transcript + " ";
+          } else {
+            interimTranscript += transcript + " ";
+          }
+        }
 
-        lastFinalRef.current = text;
-        addDebugLog?.(`[STT] final: "${text}"`);
-        onTranscription(text, true);
+        // Process final results
+        const finalText = finalTranscript.trim();
+        if (finalText && shouldProcessText(finalText)) {
+          lastProcessedTextRef.current = finalText;
+          lastFinalRef.current = finalText;
+          
+          // Add to recently processed texts
+          recentlyProcessedTextsRef.current.add(finalText);
+          setTimeout(() => {
+            recentlyProcessedTextsRef.current.delete(finalText);
+          }, 10000);
+
+          addDebugLog?.(`[STT] final: "${finalText}"`);
+          onTranscription(finalText, true);
+        } else if (finalText) {
+          addDebugLog?.(`[STT] final text skipped (duplicate/filtered): "${finalText}"`);
+        }
+
+        // Log interim results for debugging
+        if (interimTranscript.trim()) {
+          addDebugLog?.(`[STT] interim: "${interimTranscript.trim()}"`);
+        }
       };
       recognition.onend = () => {
         isListeningRef.current = false; // внешний ref из useTranscription

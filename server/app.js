@@ -1,5 +1,7 @@
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const { generalLimiter, aiLimiter, paymentLimiter, authLimiter, uploadLimiter } = require('./middlewares/rateLimit');
 const axios = require('axios');
 const https = require('https');
 const fs = require('fs');
@@ -11,7 +13,12 @@ const FormData = require('form-data');
 const OpenAI = require('openai');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('ffmpeg-static');
+const WebSocket = require('ws');
 require('dotenv').config();
+
+// Debug: check if OpenAI key is loaded
+console.log('OpenAI API key loaded:', process.env.OPENAI_API_KEY ? 'YES (' + process.env.OPENAI_API_KEY.substring(0, 10) + '...)' : 'NO');
+console.log('All env vars with OPENAI:', Object.keys(process.env).filter(k => k.includes('OPENAI')));
 
 // Set ffmpeg path
 ffmpeg.setFfmpegPath(ffmpegPath);
@@ -20,8 +27,38 @@ ffmpeg.setFfmpegPath(ffmpegPath);
 const upload = multer({ storage: multer.memoryStorage() });
 
 // Import database services
-const { userService, chatService, audioCallService, meditationService, quoteService, userStatsService, subscriptionService, memoryService, userProfileService, accessService, walletService, sessionService, _ensureUserPasswordColumn, db, schema, sqlite } = require('./database');
+const { userService, chatService, audioCallService, meditationService, quoteService, userStatsService, subscriptionService, memoryService, userProfileService, accessService, sessionService, _ensureUserPasswordColumn, db, schema, sqlite } = require('./database');
 const logger = require('./logger');
+
+// Import middlewares
+const requestIdMiddleware = require('./middlewares/requestId');
+const errorHandler = require('./middlewares/errorHandler');
+const metrics = require('./metrics');
+const { validateBody } = require('./middlewares/validate');
+
+// Import validation schemas
+const {
+  chatMessageSchema,
+  audioTranscriptionSchema,
+  audioSpeechSchema,
+  paymentCreateSchema
+} = require('./validators/schemas');
+
+// Import module routes
+const walletRoutes = require('./modules/wallet/wallet.routes');
+const subscriptionsRoutes = require('./modules/subscriptions/subscriptions.routes');
+const paymentsRoutes = require('./modules/payments/payments.routes');
+const chatRoutes = require('./modules/chat/chat.routes');
+const memoryRoutes = require('./modules/memory/memory.routes');
+const audioCallsRoutes = require('./modules/audioCalls/audioCalls.routes');
+const voiceSessionsRoutes = require('./modules/voice-sessions/voice-sessions.routes');
+const audioRoutes = require('./modules/audio/audio.routes');
+const usersRoutes = require('./modules/users/users.routes');
+const profilesRoutes = require('./modules/profiles/profiles.routes');
+const quotesRoutes = require('./modules/quotes/quotes.routes');
+const meditationsRoutes = require('./modules/meditations/meditations.routes');
+const statsRoutes = require('./modules/stats/stats.routes');
+const accessRoutes = require('./modules/access/access.routes');
 
 // Audio conversion function
 const convertAudioToWav = (inputBuffer, inputFormat) => {
@@ -419,19 +456,163 @@ const PORT = process.env.PORT || 1033;
 // In production, SSL is usually handled by Nginx reverse proxy, not Node.js
 const USE_HTTPS = process.env.USE_HTTPS === 'true';
 
-// Middleware
+// Trust proxy for proper IP detection behind nginx/reverse proxy
+app.set('trust proxy', 1);
+
+// API versioning
+const API_VERSION = 'v1';
+const API_PREFIX = `/api/${API_VERSION}`;
+
+// Helper for session cookie with proper flags for ngrok/https
+function setSessionCookie(req, res, sessionId) {
+  // For ngrok / reverse proxy req.secure may be false — check x-forwarded-proto
+  const xfProto = (req.headers['x-forwarded-proto'] || '').toString();
+  const isHttps = req.secure || xfProto === 'https';
+
+  res.cookie('sessionId', sessionId, {
+    httpOnly: true,
+    secure: isHttps,                 // ngrok => true
+    sameSite: isHttps ? 'none' : 'lax',
+    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    path: '/',
+  });
+}
+
+/**
+ * Хелпер для стандартизированного успешного ответа API
+ * @param {Object} res - Express response object
+ * @param {any} data - Данные для ответа
+ * @param {number} status - HTTP статус (по умолчанию 200)
+ */
+function sendSuccess(res, data, status = 200) {
+  const requestId = res.req.requestId;
+  res.status(status).json({
+    ok: true,
+    data,
+    requestId
+  });
+}
+
+// CORS Configuration
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
+  : ['http://localhost:5173', 'http://localhost:8000', 'http://localhost:3000']; // Default for development
+
+// Helper function for origin validation
+function isAllowedOrigin(origin) {
+  if (!origin) return true; // Allow requests with no origin (mobile apps, etc.)
+
+  // TEMPORARY: Allow all localhost origins for testing
+  if (origin.startsWith('http://localhost:')) return true;
+
+  // Exact match
+  if (allowedOrigins.includes(origin)) return true;
+
+  // In development, allow ngrok domains
+  if (process.env.NODE_ENV === 'development') {
+    if (/^https:\/\/[a-z0-9-]+\.ngrok-free\.dev$/i.test(origin)) return true;
+    if (/^https:\/\/[a-z0-9-]+\.ngrok\.io$/i.test(origin)) return true;
+  }
+
+  return false;
+}
+
+// CORS middleware (TEMPORARY: allow all for testing)
 app.use(cors({
-  origin: [
-    'https://psycholog.windexs.ru'
-  ],
-  credentials: true
+  origin: true, // Allow all origins for testing
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
 }));
 
 // Handle preflight OPTIONS requests
-app.options('*', cors());
+app.options('*', cors({
+  origin: function (origin, callback) {
+    callback(null, isAllowedOrigin(origin));
+  },
+  credentials: true
+}));
+
+// Security headers
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"], // Allow inline scripts for now
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", "data:", "https:"],
+      connectSrc: ["'self'", "https://api.openai.com"],
+      fontSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      mediaSrc: ["'self'"],
+      frameSrc: ["'none'"],
+    },
+  },
+  crossOriginEmbedderPolicy: false, // Disable for audio/video
+  hsts: {
+    maxAge: 31536000,
+    includeSubDomains: true,
+    preload: true
+  }
+}));
+
+// Rate limiting
+if (process.env.NODE_ENV !== 'development') {
+  app.use('/api', generalLimiter); // General limit for all API routes
+  // app.use('/api/chat', aiLimiter); // Strict limit for chat/AI operations - temporarily disabled
+  app.use('/api/audio', aiLimiter); // Strict limit for audio operations
+  app.use('/api/payments', paymentLimiter); // Strict limit for payments
+  app.use('/api/auth', authLimiter); // Strict limit for auth operations
+} else {
+  console.log('[Server] Rate limiting disabled in development mode');
+}
 
 app.use(express.json());
 app.use(cookieParser());
+
+// Request ID middleware (должен быть самым первым)
+// Request ID middleware (генерация requestId)
+app.use(requestIdMiddleware);
+
+// HTTP request logging middleware
+app.use((req, res, next) => {
+  console.log(`[GLOBAL] ${req.method} ${req.path} from ${req.ip}`);
+  const startTime = Date.now();
+
+  // Логируем входящий запрос
+  logger.structuredLog('info', 'http', 'Request received', req);
+
+  // Перехватываем завершение ответа
+  res.on('finish', () => {
+    const duration = Date.now() - startTime;
+    const level = res.statusCode >= 400 ? 'warn' : 'info';
+
+    logger.structuredLog(level, 'http', 'Request completed', req, {
+      status: res.statusCode,
+      durationMs: duration,
+      contentLength: res.get('Content-Length')
+    });
+  });
+
+  next();
+});
+
+// Metrics middleware
+app.use(metrics.middleware);
+
+// API versioning middleware disabled - using direct /api paths
+// app.use('/api', (req, res, next) => {
+//   // Skip if already using /api/v1/*
+//   if (req.path.startsWith(`/${API_VERSION}`)) {
+//     return next();
+//   }
+//
+//   // Redirect to v1 for backward compatibility
+//   const newPath = `/${API_VERSION}${req.path}`;
+//   console.log(`[${req.requestId}] API redirect: ${req.path} -> ${newPath}`);
+//   req.url = newPath;
+//   next();
+// });
 
 // Session middleware - check and refresh session on each request
 const sessionMiddleware = async (req, res, next) => {
@@ -444,6 +625,7 @@ const sessionMiddleware = async (req, res, next) => {
         // Session is valid, attach user to request
         req.session = session;
         req.userId = session.userId;
+        req.user = { id: session.userId };
         
         // Update last accessed time
         await sessionService.touchSession(sessionId);
@@ -452,7 +634,7 @@ const sessionMiddleware = async (req, res, next) => {
         res.clearCookie('sessionId');
       }
     } catch (error) {
-      console.error('[Session Middleware] Error checking session:', error);
+      console.error(`[${req.requestId}] [Session Middleware] Error checking session:`, error);
       res.clearCookie('sessionId');
     }
   }
@@ -521,6 +703,22 @@ const createAxiosInstance = () => {
   return instance;
 };
 
+// Mount module routes
+app.use('/api/wallet', walletRoutes);
+app.use('/api/subscriptions', subscriptionsRoutes);
+app.use('/api/payments', paymentsRoutes);
+app.use('/api/chat', chatRoutes);
+app.use('/api/memory', memoryRoutes);
+app.use('/api/audio-calls', audioCallsRoutes);
+app.use('/api/voice-sessions', voiceSessionsRoutes);
+app.use('/api/audio', audioRoutes);
+app.use('/api/users', usersRoutes);
+app.use('/api/user-profiles', profilesRoutes);
+app.use('/api/quotes', quotesRoutes);
+app.use('/api/meditations', meditationsRoutes);
+app.use('/api/stats', statsRoutes);
+app.use('/api/access', accessRoutes);
+
 // Chat completions endpoint
 app.post('/api/chat/completions', async (req, res) => {
   try {
@@ -557,259 +755,7 @@ app.post('/api/chat/completions', async (req, res) => {
   }
 });
 
-// Audio transcription endpoint
-app.post('/api/audio/transcriptions', upload.single('file'), async (req, res) => {
-  let convertedBuffer = null;
 
-  console.log(`[TRANSCRIPTION] POST /api/audio/transcriptions - Request received`);
-  console.log(`[TRANSCRIPTION] Headers:`, req.headers['content-type']);
-  console.log(`[TRANSCRIPTION] Body keys:`, Object.keys(req.body || {}));
-  console.log(`[TRANSCRIPTION] File present:`, !!req.file);
-
-  try {
-    if (!req.file) {
-      console.log(`[TRANSCRIPTION] ❌ No file in request!`);
-      return res.status(400).json({ error: 'No file uploaded' });
-    }
-
-    logger.debug('TRANSCRIPTION', `Received file: ${req.file.originalname}, size: ${req.file.size} bytes, type: ${req.file.mimetype}`);
-
-    const axiosInstance = createAxiosInstance();
-
-    let audioBuffer = req.file.buffer;
-    let filename = req.file.originalname || 'audio.wav';
-    let mimetype = req.file.mimetype;
-
-    // Try to convert to WAV, but fallback to original if conversion fails
-    logger.debug('TRANSCRIPTION', `Processing ${req.file.mimetype} file, size: ${req.file.size} bytes`);
-
-    let inputFormat = 'webm'; // default for MediaRecorder
-    if (req.file.mimetype === 'audio/mp4') {
-      inputFormat = 'mp4';
-    } else if (req.file.mimetype === 'audio/mpeg' || req.file.mimetype === 'audio/mp3') {
-      inputFormat = 'mp3';
-    } else if (req.file.mimetype === 'audio/wav') {
-      inputFormat = 'wav';
-    } else if (req.file.mimetype.includes('webm')) {
-      inputFormat = 'webm';
-    }
-
-    console.log(`[TRANSCRIPTION] Detected input format: ${inputFormat}`);
-
-    // For webm files, try direct upload first, fallback to conversion
-    if (req.file.mimetype.includes('webm')) {
-      console.log(`[TRANSCRIPTION] WebM file detected - trying direct upload first`);
-
-      // Try sending webm directly to OpenAI (they might support it)
-      console.log(`[TRANSCRIPTION] Attempting direct webm upload to OpenAI...`);
-      audioBuffer = req.file.buffer;
-      filename = 'audio.webm';
-      mimetype = 'audio/webm';
-
-      console.log(`[TRANSCRIPTION] Using webm format directly - testing OpenAI support`);
-    } else {
-      // For other formats, try conversion but allow fallback
-      try {
-        console.log(`[TRANSCRIPTION] Attempting conversion for ${inputFormat}...`);
-        convertedBuffer = await convertAudioToWav(req.file.buffer, inputFormat);
-        audioBuffer = convertedBuffer;
-        filename = 'audio.wav';
-        mimetype = 'audio/wav';
-        conversionAttempted = true;
-        console.log(`[TRANSCRIPTION] ✅ Conversion successful: ${convertedBuffer.length} bytes WAV file`);
-      } catch (conversionError) {
-        console.log(`[TRANSCRIPTION] ❌ Conversion failed: ${conversionError.message}, using original format`);
-        // Keep original format for supported formats
-        audioBuffer = req.file.buffer;
-        filename = `audio.${inputFormat}`;
-        mimetype = req.file.mimetype;
-      }
-    }
-
-    // Validate audio buffer
-    if (!audioBuffer || audioBuffer.length === 0) {
-      throw new Error('Audio buffer is empty or invalid');
-    }
-
-    console.log(`[TRANSCRIPTION] Audio buffer size: ${audioBuffer.length} bytes, ready for OpenAI SDK`);
-    logger.debug('TRANSCRIPTION', `Sending to OpenAI SDK: model=whisper-1, language=${req.body.language}, format=${req.body.response_format}, final_type=${mimetype}, file_size=${audioBuffer.length} bytes`);
-
-    // Check file size limit (25MB for OpenAI Whisper)
-    const MAX_FILE_SIZE = 25 * 1024 * 1024; // 25MB
-    if (audioBuffer.length > MAX_FILE_SIZE) {
-      logger.error('TRANSCRIPTION', `File too large: ${audioBuffer.length} bytes (max: ${MAX_FILE_SIZE})`);
-      return res.status(400).json({ error: `File too large: ${audioBuffer.length} bytes. Maximum allowed: ${MAX_FILE_SIZE} bytes` });
-    }
-
-    // Log request data (without binary file data)
-    const requestInfo = {
-      file: {
-        originalname: req.file.originalname,
-        mimetype: req.file.mimetype,
-        size: req.file.size,
-        converted: convertedBuffer !== null
-      },
-      body: {
-        language: req.body.language,
-        response_format: req.body.response_format,
-        prompt: req.body.prompt ? `${req.body.prompt.substring(0, 50)}...` : null,
-        model: req.body.model
-      },
-      final: {
-        mimeType: mimetype,
-        filename: filename,
-        fileSize: audioBuffer.length
-      }
-    };
-    logger.debug('TRANSCRIPTION', `Request info:`, requestInfo);
-
-    console.log(`[TRANSCRIPTION] Sending to OpenAI using SDK...`);
-
-    try {
-      logger.openai.request('transcription', { fileSize: audioBuffer.length, mimeType: mimetype });
-
-      // Use OpenAI SDK for reliable file upload
-      // Create a proper file object from the buffer by writing to temp file
-      const tempFilePath = path.join(__dirname, `temp_transcribe_${Date.now()}.${filename.split('.').pop()}`);
-      
-      // Write buffer to temp file
-      fs.writeFileSync(tempFilePath, audioBuffer);
-      console.log(`[TRANSCRIPTION] Temp file created: ${tempFilePath}`);
-
-      // Use OpenAI SDK to transcribe
-      const transcription = await openai.audio.transcriptions.create({
-        file: fs.createReadStream(tempFilePath),
-        model: 'whisper-1',
-        language: req.body.language || 'ru',
-        response_format: req.body.response_format || 'text',
-        prompt: req.body.prompt || undefined
-      });
-
-      // Clean up temp file
-      try {
-        fs.unlinkSync(tempFilePath);
-        console.log(`[TRANSCRIPTION] Temp file deleted: ${tempFilePath}`);
-      } catch (cleanupError) {
-        console.log(`[TRANSCRIPTION] Failed to delete temp file: ${cleanupError.message}`);
-      }
-
-      console.log(`[TRANSCRIPTION] ✅ OpenAI SDK call successful`);
-      console.log(`[TRANSCRIPTION] Transcription type:`, typeof transcription);
-
-      // Return in the expected format
-      if (typeof transcription === 'string') {
-        res.json({ text: transcription });
-      } else {
-        res.json(transcription);
-      }
-
-    } catch (apiError) {
-      console.log(`[TRANSCRIPTION] ❌ OpenAI SDK call failed:`, apiError.message);
-
-      // If webm file failed and we haven't tried conversion yet, try converting to WAV
-      if (mimetype === 'audio/webm' && req.file.mimetype.includes('webm')) {
-        console.log(`[TRANSCRIPTION] WebM direct upload failed, trying conversion to WAV...`);
-
-        try {
-          // Try conversion as fallback
-          let conversionSuccess = false;
-
-          try {
-            convertedBuffer = await convertAudioToWav(req.file.buffer, 'webm');
-            conversionSuccess = true;
-            console.log(`[TRANSCRIPTION] ✅ Fallback WebM->WAV conversion successful`);
-          } catch (convError) {
-            console.log(`[TRANSCRIPTION] ❌ Fallback conversion failed: ${convError.message}`);
-            try {
-              convertedBuffer = await convertAudioToWavAlternative(req.file.buffer);
-              conversionSuccess = true;
-              console.log(`[TRANSCRIPTION] ✅ Fallback alternative conversion successful`);
-            } catch (altConvError) {
-              console.log(`[TRANSCRIPTION] ❌ Fallback alternative conversion also failed: ${altConvError.message}`);
-            }
-          }
-
-          if (conversionSuccess && convertedBuffer) {
-            // Retry with converted file
-            const retryTempPath = path.join(__dirname, `temp_retry_${Date.now()}.wav`);
-            fs.writeFileSync(retryTempPath, convertedBuffer);
-
-            console.log(`[TRANSCRIPTION] Retrying with converted WAV file...`);
-            const retryTranscription = await openai.audio.transcriptions.create({
-              file: fs.createReadStream(retryTempPath),
-              model: 'whisper-1',
-              language: req.body.language || 'ru',
-              response_format: req.body.response_format || 'text',
-              prompt: req.body.prompt || undefined
-            });
-
-            // Clean up retry temp file
-            try {
-              fs.unlinkSync(retryTempPath);
-            } catch (cleanupError) {
-              console.log(`[TRANSCRIPTION] Failed to delete retry temp file: ${cleanupError.message}`);
-            }
-
-            console.log(`[TRANSCRIPTION] ✅ Retry with WAV successful`);
-            if (typeof retryTranscription === 'string') {
-              res.json({ text: retryTranscription });
-            } else {
-              res.json(retryTranscription);
-            }
-            return;
-          }
-        } catch (retryError) {
-          console.log(`[TRANSCRIPTION] ❌ Retry with conversion also failed: ${retryError.message}`);
-        }
-      }
-
-      console.log(`[TRANSCRIPTION] Error stack:`, apiError.stack);
-      throw apiError;
-    }
-
-  } catch (error) {
-    logger.error('TRANSCRIPTION', `Transcription failed: ${error.message}`, {
-      status: error.response?.status,
-      statusText: error.response?.statusText,
-      data: error.response?.data,
-      fileInfo: req.file ? {
-        originalname: req.file.originalname,
-        mimetype: req.file.mimetype,
-        size: req.file.size
-      } : null,
-      proxyEnabled: useProxy,
-      converted: convertedBuffer !== null,
-      stack: error.stack
-    });
-
-    logger.openai.error('transcription', error);
-    res.status(error.response?.status || 500).json({
-      error: error.response?.data || { message: error.message }
-    });
-  }
-});
-
-// Audio speech endpoint
-app.post('/api/audio/speech', async (req, res) => {
-  try {
-    const axiosInstance = createAxiosInstance();
-    const response = await axiosInstance.post('https://api.openai.com/v1/audio/speech', req.body, {
-      responseType: 'arraybuffer'
-    });
-
-    res.set({
-      'Content-Type': 'audio/mpeg',
-      'Content-Length': response.data.length
-    });
-
-    res.send(response.data);
-  } catch (error) {
-    logger.openai.error('speech synthesis', error);
-    res.status(error.response?.status || 500).json({
-      error: error.response?.data || { message: error.message }
-    });
-  }
-});
 
 // Models endpoint
 app.get('/api/models', async (req, res) => {
@@ -942,26 +888,34 @@ app.post('/api/auth/register', async (req, res) => {
       user = await userService.createUser(email, name, password);
     }
 
-    // Create session for new user
+    // ✅ CREATE 3-DAY TRIAL SUBSCRIPTION for new users
+    if (!existingUser) {
+      try {
+        const { subscriptionService } = require('./database');
+        const subscriptionId = await subscriptionService.createSubscription(user.id, 'trial_3_days', null);
+        console.log('3-day trial subscription created for new user:', user.id, 'subscription:', subscriptionId);
+      } catch (error) {
+        console.error('Error creating trial subscription for new user:', error);
+        // Don't fail registration if subscription creation fails
+      }
+    }
+
+    // ✅ CREATE SESSION (autologin)
     const ipAddress = req.ip || req.connection.remoteAddress;
     const userAgent = req.get('user-agent');
     const session = await sessionService.createSession(user.id, ipAddress, userAgent);
 
-    // Set HTTP-only cookie with session ID
-    res.cookie('sessionId', session.sessionId, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 30 * 24 * 60 * 60 * 1000 // 30 days
+    // ✅ SET COOKIE with proper flags for ngrok/https
+    setSessionCookie(req, res, session.sessionId);
+
+    return res.status(existingUser ? 200 : 201).json({
+      user: sanitizeUser(user),
+      sessionId: session.sessionId
     });
 
-    res.status(existingUser ? 200 : 201).json({ 
-      user: sanitizeUser(user),
-      sessionId: session.sessionId 
-    });
   } catch (error) {
     console.error('[Auth] Error registering user:', error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 });
 
@@ -1021,38 +975,54 @@ app.post('/api/auth/logout', async (req, res) => {
 
 // Session endpoints
 app.get('/api/auth/session', async (req, res) => {
+  console.log('[DEBUG] /api/auth/session route hit');
   try {
     const sessionId = req.cookies?.sessionId;
     if (!sessionId) {
       return res.status(401).json({ error: 'No session found' });
     }
 
-    const session = await sessionService.getSession(sessionId);
+    let session;
+    try {
+      session = await sessionService.getSession(sessionId);
+    } catch (e) {
+      // Любая ошибка чтения сессии => считаем сессию невалидной
+      console.error(`[${req.requestId}] getSession failed:`, e);
+      res.clearCookie('sessionId');
+      return res.status(401).json({ error: 'Invalid or expired session' });
+    }
+
     if (!session) {
       res.clearCookie('sessionId');
       return res.status(401).json({ error: 'Invalid or expired session' });
     }
 
     // Update last accessed time
-    await sessionService.touchSession(sessionId);
+    try {
+      await sessionService.touchSession(sessionId);
+    } catch (e) {
+      console.error(`[${req.requestId}] touchSession failed:`, e);
+      // Не критично, продолжаем
+    }
 
     // Get user data
     const user = await userService.getUserById(session.userId);
     if (!user) {
+      // User not found - session is invalid, clean it up
       await sessionService.deleteSession(sessionId);
       res.clearCookie('sessionId');
-      return res.status(404).json({ error: 'User not found' });
+      return res.status(401).json({ error: 'Invalid or expired session' });
     }
 
-    res.json({ 
+    res.json({
       user: sanitizeUser(user),
       session: {
-        sessionId: session.sessionId,
+        sessionId: session.sessionId ?? session.id,
         expiresAt: session.expiresAt
       }
     });
   } catch (error) {
-    console.error('[Session] Error getting session:', error);
+    console.error(`[${req.requestId}] /api/auth/session fatal:`, error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -1125,34 +1095,6 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-app.get('/api/users/by-email', async (req, res) => {
-  try {
-    const email = req.query.email;
-    logger.debug('USER', `Getting user by email: ${email}`);
-
-    if (!email || typeof email !== 'string') {
-      console.log('[User] Invalid email parameter');
-      return res.status(400).json({ error: 'Email is required' });
-    }
-
-    const user = await userService.getUserByEmail(email);
-    if (user) {
-      logger.user.found(user.id, email);
-    } else {
-      logger.user.notFound(email);
-    }
-
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    res.json(sanitizeUser(user));
-  } catch (error) {
-    console.error('[User] Error getting user by email:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
 app.get('/api/users/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
@@ -1207,78 +1149,8 @@ app.put('/api/chat/sessions/:sessionId/end', async (req, res) => {
   }
 });
 
-app.post('/api/chat/messages', async (req, res) => {
-  try {
-    const { sessionId, userId, content, role } = req.body;
-    const message = await chatService.addChatMessage(sessionId, userId, content, role);
-    res.json(message);
-  } catch (error) {
-    console.error('Error adding chat message:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
+// Chat routes are handled by chat.routes.js
 
-app.get('/api/chat/sessions/:sessionId/messages', async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    const messages = await chatService.getChatMessages(sessionId);
-    res.json(messages);
-  } catch (error) {
-    console.error('Error getting chat messages:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/users/:userId/chat-sessions', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const limit = parseInt(req.query.limit) || 10;
-    const sessions = await chatService.getUserChatSessions(userId, limit);
-    res.json(sessions);
-  } catch (error) {
-    console.error('Error getting user chat sessions:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Audio call endpoints
-app.post('/api/audio-calls', async (req, res) => {
-  try {
-    const { userId } = req.body;
-    const call = await audioCallService.createAudioCall(userId);
-    res.json(call);
-  } catch (error) {
-    console.error('Error creating audio call:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.put('/api/audio-calls/:callId/end', async (req, res) => {
-  try {
-    const { callId } = req.params;
-    const { duration } = req.body;
-    const call = await audioCallService.endAudioCall(callId, duration);
-    if (!call) {
-      return res.status(404).json({ error: 'Audio call not found' });
-    }
-    res.json(call);
-  } catch (error) {
-    console.error('Error ending audio call:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/users/:userId/audio-calls', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const limit = parseInt(req.query.limit) || 10;
-    const calls = await audioCallService.getUserAudioCalls(userId, limit);
-    res.json(calls);
-  } catch (error) {
-    console.error('Error getting user audio calls:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
 
 // Meditation endpoints
 app.post('/api/meditations', async (req, res) => {
@@ -1315,199 +1187,7 @@ app.get('/api/users/:userId/meditations/stats', async (req, res) => {
   }
 });
 
-// Quote endpoints
-app.get('/api/quotes', async (req, res) => {
-  try {
-    const quotes = await quoteService.getAllQuotes();
-    res.json(quotes);
-  } catch (error) {
-    console.error('Error getting quotes:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/quotes/:quoteId/view', async (req, res) => {
-  try {
-    const { quoteId } = req.params;
-    const { userId, liked } = req.body;
-    const view = await quoteService.viewQuote(userId, quoteId, liked);
-    res.json(view);
-  } catch (error) {
-    console.error('Error viewing quote:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/quotes/:quoteId/toggle-like', async (req, res) => {
-  try {
-    const { quoteId } = req.params;
-    const { userId } = req.body;
-    const view = await quoteService.toggleQuoteLike(userId, quoteId);
-    res.json(view);
-  } catch (error) {
-    console.error('Error toggling quote like:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/users/:userId/quotes/views', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const limit = parseInt(req.query.limit) || 20;
-    const views = await quoteService.getUserQuoteViews(userId, limit);
-    res.json(views);
-  } catch (error) {
-    console.error('Error getting user quote views:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/users/:userId/quotes/stats', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const stats = await quoteService.getUserQuoteStats(userId);
-    res.json(stats);
-  } catch (error) {
-    console.error('Error getting user quote stats:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/users/:userId/quotes/liked', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const limit = parseInt(req.query.limit) || 50;
-    const quotes = await quoteService.getUserLikedQuotes(userId, limit);
-    res.json(quotes);
-  } catch (error) {
-    console.error('Error getting user liked quotes:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// User stats endpoints
-app.get('/api/users/:userId/stats', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const stats = await userStatsService.getUserStats(userId);
-    res.json(stats);
-  } catch (error) {
-    console.error('Error getting user stats:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Subscription endpoints
-app.post('/api/subscriptions', async (req, res) => {
-  try {
-    const { userId, plan, yookassaPaymentId } = req.body;
-    const subscription = await subscriptionService.createSubscription(userId, plan, yookassaPaymentId);
-    res.json(subscription);
-  } catch (error) {
-    console.error('Error creating subscription:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// --- Wallet endpoints ---
-function normalizeWalletResponse(wallet) {
-  return {
-    balance: Number((wallet.balance / 100).toFixed(2)),
-    balanceKopecks: wallet.balance,
-    transactions: (wallet.transactions || []).map((t) => {
-      let parsedMeta = undefined;
-      try {
-        parsedMeta = t.meta && typeof t.meta === 'string' ? JSON.parse(t.meta) : undefined;
-      } catch (error) {
-        console.warn('Failed to parse transaction meta:', error);
-        parsedMeta = undefined;
-      }
-      return {
-        id: t.id,
-        type: t.type,
-        amount: t.amount,
-        amountRub: Number((t.amount / 100).toFixed(2)),
-        meta: parsedMeta,
-        idempotencyKey: t.idempotencyKey,
-        createdAt: t.createdAt,
-      };
-    }),
-  };
-}
-
-app.get('/api/wallet', async (req, res) => {
-  try {
-    const userId = req.query.userId || req.body?.userId;
-    if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
-    }
-    const wallet = await walletService.getWallet(userId);
-    res.json(normalizeWalletResponse(wallet));
-  } catch (error) {
-    console.error('Error fetching wallet:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/wallet/topup', async (req, res) => {
-  try {
-    const { userId, amount, meta } = req.body;
-    if (!userId || amount === undefined) {
-      return res.status(400).json({ error: 'userId and amount are required' });
-    }
-    const amountNumber = Number(amount);
-    const amountKopecks = Math.round(amountNumber * 100);
-    if (!Number.isFinite(amountKopecks) || amountKopecks <= 0) {
-      return res.status(400).json({ error: 'Invalid amount' });
-    }
-
-    const result = await walletService.topUp(userId, amountKopecks, meta);
-    res.json({
-      balance: Number((result.balance / 100).toFixed(2)),
-      balanceKopecks: result.balance,
-      transaction: {
-        ...result.transaction,
-        amountRub: Number((result.transaction.amount / 100).toFixed(2)),
-      },
-    });
-  } catch (error) {
-    console.error('Error topping up wallet:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/wallet/debit', async (req, res) => {
-  try {
-    const { userId, amount, reason, idempotencyKey } = req.body;
-    if (!userId || amount === undefined) {
-      return res.status(400).json({ error: 'userId and amount are required' });
-    }
-    const amountNumber = Number(amount);
-    const amountKopecks = Math.round(amountNumber * 100);
-    if (!Number.isFinite(amountKopecks) || amountKopecks <= 0) {
-      return res.status(400).json({ error: 'Invalid amount' });
-    }
-
-    const result = await walletService.debit(userId, amountKopecks, reason, idempotencyKey);
-    res.json({
-      balance: Number((result.balance / 100).toFixed(2)),
-      balanceKopecks: result.balance,
-      transaction: {
-        ...result.transaction,
-        amountRub: Number((result.transaction.amount / 100).toFixed(2)),
-      },
-    });
-  } catch (error) {
-    console.error('Error debiting wallet:', error);
-    if (error.status === 402) {
-      return res.status(402).json({ error: 'insufficient_funds' });
-    }
-    if (error.status) {
-      return res.status(error.status).json({ error: error.message });
-    }
-    res.status(500).json({ error: error.message });
-  }
-});
+// Wallet routes moved to modules/wallet/wallet.routes.js
 
 app.get('/api/users/:userId/subscription', async (req, res) => {
   try {
@@ -1651,234 +1331,15 @@ app.put('/api/user-profiles/:userId/concerns', async (req, res) => {
   }
 });
 
-// Payment endpoints - ЮKassa ShopAI integration
-// Shop ID: 1183996, Token: live_OTmJmdMHX6ysyUcUpBz5kt-dmSq1pT-Y5gLgmpT1jXg
-app.post('/api/payments/create', async (req, res) => {
-  try {
-    const { amount, confirmation, description, metadata, receipt } = req.body;
+// Payment routes moved to modules/payments/payments.routes.js
 
-    logger.debug('PAYMENT', `Creating payment: ${amount} руб`, { metadata });
-
-    const yookassaPayload = {
-      amount,
-      capture: true,
-      confirmation,
-      description: description || 'Оплата психологических услуг',
-      metadata: metadata || {},
-      receipt,
-    };
-
-    logger.debug('PAYMENT', 'Sending payment to YooKassa', { amount: yookassaPayload.amount });
-
-    // Создаем платеж в ЮKassa через API
-    const yookassaResponse = await fetch('https://api.yookassa.ru/v3/payments', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Idempotence-Key': `${Date.now()}-${Math.random()}`,
-        'Authorization': `Basic ${Buffer.from(`1183996:live_OTmJmdMHX6ysyUcUpBz5kt-dmSq1pT-Y5gLgmpT1jXg`).toString('base64')}`,
-      },
-      body: JSON.stringify(yookassaPayload),
-    });
-
-    logger.debug('PAYMENT', `YooKassa response status: ${yookassaResponse.status}`);
-
-    if (!yookassaResponse.ok) {
-      const error = await yookassaResponse.text();
-      logger.payment.error('creation', error);
-      throw new Error(`Ошибка при создании платежа: ${error}`);
-    }
-
-    const paymentData = await yookassaResponse.json();
-    logger.payment.created(paymentData.id, paymentData.amount?.value, metadata?.userId);
-
-    res.json({
-      id: paymentData.id,
-      status: paymentData.status,
-      confirmation: paymentData.confirmation,
-    });
-
-  } catch (error) {
-    logger.payment.error('creation', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Payment status + fallback topup
-app.get('/api/payments/status', async (req, res) => {
-  try {
-    const paymentId = req.query.paymentId;
-    if (!paymentId) {
-      return res.status(400).json({ error: 'paymentId is required' });
-    }
-
-    const yookassaResponse = await fetch(`https://api.yookassa.ru/v3/payments/${paymentId}`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Basic ${Buffer.from(`1183996:live_OTmJmdMHX6ysyUcUpBz5kt-dmSq1pT-Y5gLgmpT1jXg`).toString('base64')}`,
-      },
-    });
-
-    if (!yookassaResponse.ok) {
-      const errorText = await yookassaResponse.text();
-      logger.payment.error('status', new Error(errorText));
-      return res.status(500).json({ error: 'Failed to fetch payment status' });
-    }
-
-    const paymentData = await yookassaResponse.json();
-    const metadata = paymentData.metadata || {};
-
-    // Fallback topup if webhook didn't process
-    if (
-      paymentData.status === 'succeeded' &&
-      metadata?.type === 'wallet_topup' &&
-      metadata?.userId &&
-      paymentData.amount?.value
-    ) {
-      const alreadyProcessed = await walletService.hasPaymentTransaction(paymentId);
-      if (!alreadyProcessed) {
-        const amountValue = Number(paymentData.amount.value);
-        const amountKopecks = Math.round(amountValue * 100);
-        if (Number.isFinite(amountKopecks) && amountKopecks > 0) {
-          await walletService.topUp(metadata.userId, amountKopecks, {
-            paymentId,
-            provider: 'yoomoney',
-            type: 'wallet_topup',
-            source: 'status_poll',
-          });
-          logger.payment.succeeded(paymentId, metadata.userId);
-        }
-      }
-    }
-
-    res.json({
-      id: paymentData.id,
-      status: paymentData.status,
-      metadata: paymentData.metadata,
-      amount: paymentData.amount,
-      confirmation: paymentData.confirmation,
-    });
-  } catch (error) {
-    logger.payment.error('status', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Webhook endpoint for Yookassa payment notifications
-app.post('/api/payments/webhook', async (req, res) => {
-  try {
-    const notification = req.body;
-    logger.debug('WEBHOOK', 'Received notification from YooKassa', { event: notification.event, paymentId: notification.object?.id });
-
-    // Verify notification is from Yookassa
-    if (notification.event === 'payment.succeeded') {
-      const payment = notification.object;
-      logger.payment.succeeded(payment.id, payment.metadata?.userId);
-      logger.debug('WEBHOOK', `Payment metadata for ${payment.id}`, payment.metadata);
-
-      if (payment.metadata?.type === 'wallet_topup' && payment.metadata?.userId) {
-        // Пополнение кошелька
-        const amountValue = Number(payment.amount?.value || 0);
-        const amountKopecks = Math.round(amountValue * 100);
-        if (Number.isFinite(amountKopecks) && amountKopecks > 0) {
-          await walletService.topUp(payment.metadata.userId, amountKopecks, {
-            paymentId: payment.id,
-            provider: 'yoomoney',
-            type: 'wallet_topup',
-          });
-          logger.payment.succeeded(payment.id, payment.metadata.userId);
-        } else {
-          logger.warn('WEBHOOK', `Invalid amount in payment ${payment.id}`, { amount: payment.amount?.value });
-        }
-      } else if (payment.metadata?.userId && payment.metadata?.plan) {
-        // Старый сценарий подписок
-        logger.debug('WEBHOOK', `Creating subscription for user ${payment.metadata.userId}, plan ${payment.metadata.plan}`);
-        const subscriptionId = await subscriptionService.createSubscription(
-          payment.metadata.userId,
-          payment.metadata.plan,
-          payment.id
-        );
-        logger.subscription.created(payment.metadata.userId, payment.metadata.plan, subscriptionId);
-      } else {
-        logger.warn('WEBHOOK', `Missing metadata in payment ${payment.id}`, {
-          userId: payment.metadata?.userId,
-          plan: payment.metadata?.plan,
-          type: payment.metadata?.type
-        });
-      }
-    }
-
-    // Always respond with 200 to acknowledge receipt
-    res.status(200).json({ success: true });
-
-  } catch (error) {
-    logger.error('WEBHOOK', 'Error processing webhook', { error: error.message });
-    // Still return 200 to avoid retries
-    res.status(200).json({ success: false, error: error.message });
-  }
-});
-
-app.get('/api/payments/verify/:paymentId', async (req, res) => {
-  try {
-    const { paymentId } = req.params;
-    logger.debug('PAYMENT', `Verifying payment: ${paymentId}`);
-
-    // Проверяем статус платежа в ЮKassa
-    const yookassaResponse = await fetch(`https://api.yookassa.ru/v3/payments/${paymentId}`, {
-      method: 'GET',
-      headers: {
-        'Authorization': `Basic ${Buffer.from(`1183996:live_OTmJmdMHX6ysyUcUpBz5kt-dmSq1pT-Y5gLgmpT1jXg`).toString('base64')}`,
-      },
-    });
-
-    if (!yookassaResponse.ok) {
-      logger.payment.error('verification', new Error(`YooKassa API error: ${yookassaResponse.status}`));
-      throw new Error('Ошибка при проверке платежа');
-    }
-
-    const paymentData = await yookassaResponse.json();
-    logger.debug('PAYMENT', `Payment status: ${paymentData.status}, amount: ${paymentData.amount?.value}`, paymentData.metadata);
-
-    // Создаем подписку при успешной оплате
-    if (paymentData.status === 'succeeded' && paymentData.metadata?.userId) {
-      logger.debug('PAYMENT', `Payment succeeded for user ${paymentData.metadata.userId}, checking subscription`);
-
-      // Проверяем, не обрабатывали ли мы уже этот платеж
-      const existingSubscription = await subscriptionService.getUserSubscription(paymentData.metadata.userId);
-      logger.debug('PAYMENT', `Current subscription for user ${paymentData.metadata.userId}`, existingSubscription);
-
-      const subscriptionId = await subscriptionService.createSubscription(
-        paymentData.metadata.userId,
-        paymentData.metadata.plan,
-        paymentId
-      );
-      logger.subscription.created(paymentData.metadata.userId, paymentData.metadata.plan, subscriptionId);
-
-      // Проверяем результат обновления
-      const updatedSubscription = await subscriptionService.getUserSubscription(paymentData.metadata.userId);
-      logger.debug('PAYMENT', `Updated subscription for user ${paymentData.metadata.userId}`, updatedSubscription);
-    } else {
-      logger.debug('PAYMENT', `Skipping subscription creation`, {
-        status: paymentData.status,
-        userId: paymentData.metadata?.userId,
-        plan: paymentData.metadata?.plan
-      });
-    }
-
-    res.json(paymentData);
-
-  } catch (error) {
-    logger.payment.error('verification', error);
-    res.status(500).json({ error: error.message });
-  }
-});
+// Payment routes moved to modules/payments/payments.routes.js
 
 // Access control endpoints
 app.get('/api/users/:userId/audio-access', async (req, res) => {
   try {
     const { userId } = req.params;
-    const access = await accessService.checkAudioSessionAccess(userId);
+    const access = await accessService.checkAudioAccess(userId);
     res.json(access);
   } catch (error) {
     console.error('Error checking audio access:', error);
@@ -1958,8 +1419,242 @@ app.get('/health', (req, res) => {
   res.json({ status: 'OK', timestamp: new Date().toISOString() });
 });
 
+// Readiness check
+app.get('/ready', async (req, res) => {
+  try {
+    // Проверяем подключение к БД
+    const { db } = require('./db');
+    await db.execute('SELECT 1');
+
+    // Проверяем критические переменные окружения
+    const requiredEnvVars = ['OPENAI_API_KEY'];
+    const missingVars = requiredEnvVars.filter(varName => !process.env[varName]);
+
+    if (missingVars.length > 0) {
+      return res.status(503).json({
+        status: 'not ready',
+        reason: `Missing environment variables: ${missingVars.join(', ')}`
+      });
+    }
+
+    res.json({
+      status: 'ready',
+      timestamp: new Date().toISOString(),
+      db: 'connected',
+      env: 'configured'
+    });
+  } catch (error) {
+    logger.structuredLog('error', 'health', 'Readiness check failed', req, {
+      error: error.message
+    });
+
+    res.status(503).json({
+      status: 'not ready',
+      reason: 'Database connection failed',
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+// Metrics endpoint
+app.get('/metrics', async (req, res) => {
+  try {
+    const metricsData = await metrics.getMetrics();
+    res.set('Content-Type', 'text/plain; charset=utf-8');
+    res.send(metricsData);
+  } catch (error) {
+    logger.structuredLog('error', 'metrics', 'Failed to collect metrics', req, {
+      error: error.message
+    });
+    res.status(500).send('Error collecting metrics');
+  }
+});
+
+// Error handling middleware (должен быть самым последним)
+app.use(errorHandler);
+
+// WebSocket proxy for Voice API
+// allowlist для upstream (строго ограничить)
+const ALLOWED_UPSTREAM_HOSTS = new Set([
+  "176.109.109.217",
+  // добавьте ваши домены/хосты
+]);
+
+function isAllowedUpstream(upstreamUrl) {
+  try {
+    const u = new URL(upstreamUrl);
+    if (!(u.protocol === "ws:" || u.protocol === "wss:")) return false;
+    if (!ALLOWED_UPSTREAM_HOSTS.has(u.hostname)) return false;
+    // при желании — фиксируйте порт
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeUpstream(upstreamUrl) {
+  try {
+    const u = new URL(upstreamUrl);
+
+    // STT backend принимает WS на любом пути, главное чтобы был token в query
+    // НЕ меняем pathname - оставляем как есть (/v1/voice/ws или /)
+
+    // Если upstream - это внешний IP этого же сервера, заменяем на localhost
+    // Это необходимо из-за NAT (сервер не может подключиться к своему внешнему IP)
+    if (u.hostname === '176.109.109.217') {
+      u.hostname = '127.0.0.1';
+    }
+
+    return u.toString();
+  } catch (e) {
+    return upstreamUrl;
+  }
+}
+
+function handleVoiceProxy(clientWs, req) {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const token = url.searchParams.get("token");
+  const upstream = url.searchParams.get("upstream");
+  const sid = url.searchParams.get("sid");
+  const agent = url.searchParams.get("agent");
+
+  console.log("[VOICE-WS] client connected", { sid, agent, hasToken: !!token, upstream });
+
+  if (!token || !upstream) {
+    console.error("[VOICE-WS] Missing token or upstream");
+    try { clientWs.close(1008, "Missing token/upstream"); } catch {}
+    return;
+  }
+
+  // 1. Проверяем ИСХОДНЫЙ upstream (без модификаций) - безопасность ДО трансформаций
+  if (!isAllowedUpstream(upstream)) {
+    console.error("[VOICE-WS] Upstream not allowed:", upstream);
+    try { clientWs.close(1008, "Bad upstream"); } catch {}
+    return;
+  }
+
+  // 2. После проверки — нормализуем
+  const upstreamNorm = normalizeUpstream(upstream);
+  
+  // 3. Добавляем token в query параметры (STT backend ожидает token в URL, не в headers)
+  const upstreamUrl = new URL(upstreamNorm);
+  upstreamUrl.searchParams.set("token", token);
+  const upstreamWithToken = upstreamUrl.toString();
+  
+  console.log("[VOICE-WS] upstreamNorm:", upstreamNorm);
+  console.log("[VOICE-WS] upstreamWithToken:", upstreamWithToken);
+
+  let upstreamWs;
+  let opened = false;
+
+  // Таймаут на подключение к upstream (7 секунд)
+  const connectTimeout = setTimeout(() => {
+    if (!opened) {
+      console.error("[VOICE-WS] upstream connect timeout");
+      try { clientWs.close(1011, "Upstream connect timeout"); } catch {}
+      try { upstreamWs?.terminate?.(); } catch {}
+    }
+  }, 7000);
+
+  // Открываем upstream WS к STT (токен в URL query параметрах)
+  upstreamWs = new WebSocket(upstreamWithToken, {
+    handshakeTimeout: 7000,
+  });
+
+  // Настройки бинарного режима
+  upstreamWs.binaryType = "arraybuffer";
+  clientWs.binaryType = "arraybuffer";
+
+  const closeSafe = (ws, code, reason) => {
+    try { if (ws.readyState === WebSocket.OPEN) ws.close(code, reason); } catch {}
+  };
+
+  upstreamWs.on("open", () => {
+    opened = true;
+    clearTimeout(connectTimeout);
+    console.log("[VOICE-WS] upstream OPEN", { upstream });
+  });
+
+  upstreamWs.on("message", (data, isBinary) => {
+    // Прокидываем upstream -> client
+    if (clientWs.readyState === WebSocket.OPEN) {
+      try {
+        // Логируем только текстовые сообщения для отладки
+        if (!isBinary) {
+          try {
+            const msg = JSON.parse(data.toString());
+            console.log("[VOICE-WS] upstream->client:", msg.event || msg.type || 'message');
+          } catch {}
+        } else {
+          console.log("[VOICE-WS] upstream->client: binary data", data.length, "bytes");
+        }
+        clientWs.send(data, { binary: isBinary });
+      } catch (e) {
+        console.error("[VOICE-WS] Failed to send to client:", e.message);
+      }
+    }
+  });
+
+  clientWs.on("message", (data, isBinary) => {
+    // Прокидываем client -> upstream
+    if (upstreamWs.readyState === WebSocket.OPEN) {
+      try {
+        // Логируем только текстовые сообщения для отладки
+        if (!isBinary) {
+          try {
+            const msg = JSON.parse(data.toString());
+            console.log("[VOICE-WS] client->upstream:", msg.config ? 'config' : msg.chat || 'message');
+          } catch {}
+        } else {
+          console.log("[VOICE-WS] client->upstream: binary data", data.length, "bytes");
+        }
+        upstreamWs.send(data, { binary: isBinary });
+      } catch (e) {
+        console.error("[VOICE-WS] Failed to send to upstream:", e.message);
+      }
+    }
+  });
+
+  upstreamWs.on("close", (code, reason) => {
+    console.warn("[VOICE-WS] upstream CLOSE", code, reason?.toString());
+    closeSafe(clientWs, code || 1011, reason?.toString() || "Upstream closed");
+  });
+
+  clientWs.on("close", (code, reason) => {
+    console.warn("[VOICE-WS] client CLOSE", code, reason?.toString());
+    closeSafe(upstreamWs, code || 1000, reason?.toString() || "Client closed");
+  });
+
+  upstreamWs.on("error", (e) => {
+    console.error("[VOICE-WS] upstream ERROR", e?.message || e);
+    closeSafe(clientWs, 1011, "Upstream error");
+  });
+
+  clientWs.on("error", (e) => {
+    console.error("[VOICE-WS] client ERROR", e?.message || e);
+    closeSafe(upstreamWs, 1011, "Client error");
+  });
+}
+
+function setupWebSocketProxy(server) {
+  const wss = new WebSocket.Server({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === "/voice-ws") {
+      wss.handleUpgrade(req, socket, head, (ws) => handleVoiceProxy(ws, req));
+      return;
+    }
+    socket.destroy();
+  });
+
+  console.log('[WS Proxy] WebSocket proxy configured to handle /voice-ws upgrades with upstream validation');
+}
+
 // Initialize database before starting server
 initializeDatabase().then(() => {
+  let server;
+
   if (USE_HTTPS) {
     // Start HTTPS server
     const httpsOptions = {
@@ -1967,7 +1662,8 @@ initializeDatabase().then(() => {
       cert: fs.readFileSync(path.join(__dirname, 'cert.pem'))
     };
 
-    https.createServer(httpsOptions, app).listen(PORT, '0.0.0.0', () => {
+    server = https.createServer(httpsOptions, app);
+    server.listen(PORT, '0.0.0.0', () => {
       logger.server.started(PORT, 'HTTPS');
       if (useProxy) {
         logger.info('SERVER', `Proxy enabled: ${proxyConfig.host}:${proxyConfig.port}`);
@@ -1975,13 +1671,16 @@ initializeDatabase().then(() => {
     });
   } else {
     // Start HTTP server
-    app.listen(PORT, '0.0.0.0', () => {
+    server = app.listen(PORT, '0.0.0.0', () => {
       logger.server.started(PORT, 'HTTP');
       if (useProxy) {
         logger.info('SERVER', `Proxy enabled: ${proxyConfig.host}:${proxyConfig.port}`);
       }
     });
   }
+
+  // Setup WebSocket proxy
+  setupWebSocketProxy(server);
 }).catch((error) => {
   logger.error('DB', 'Ошибка initialization', error);
   logger.error('SERVER', 'Ошибка сервера', error);

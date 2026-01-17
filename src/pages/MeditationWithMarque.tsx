@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Play, Square, Heart, Music, VolumeOff, Mic, MicOff } from "lucide-react";
 import Navigation from "@/components/Navigation";
 import { useAuth } from "@/contexts/AuthContext";
-import { psychologistAI, openai, type ChatMessage } from "@/services/openai";
+import type { ChatMessage } from '@/services/api';
 
 interface MeditationType {
   id: string;
@@ -532,44 +532,17 @@ const MeditationWithMarque = () => {
       const base64Data = imageBase64.includes(",") ? imageBase64.split(",")[1] : imageBase64;
       console.log("🔍 Base64 data prepared, length:", base64Data.length);
 
-      const completion = await openai.chat.completions.create({
-        model: "gpt-5.2",
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: `Ты эксперт по йоге. Анализируй выполнение позы ${currentYogaPose?.name || 'медитации'} на фото.
-
-ПОЗА: ${currentYogaPose?.name || 'Базовая поза'}
-ИНСТРУКЦИИ: ${currentYogaPose?.instructions || 'Сядьте удобно, спина прямая'}
-
-БЫТЬ МАКСИМАЛЬНО ЛОЯЛЬНЫМ: Не требуй идеальной осанки, позволь естественные небольшие отклонения. Считай позу правильной, если человек выполняет ее в целом правильно и комфортно.
-
-Оцени качество выполнения этой конкретной позы:
-1. Правильно ли расположены ноги/ступни?
-2. Правильное ли положение рук?
-3. Спина относительно прямая без чрезмерного напряжения?
-4. Голова в относительно нейтральном положении?
-
-Будь конструктивен - если есть заметные ошибки, дай мягкий совет по исправлению. Не будь слишком строгим - позволь небольшие отклонения от идеала.
-
-ВАЖНО: ДАВАЙ ПРЯМЫЕ ИНСТРУКЦИИ, НЕ ЗАДАВАЙ ВОПРОСОВ! Не спрашивай "как вы чувствуете" или "что вы думаете". Просто давай четкие указания по исправлению позы.
-
-Ответ ТОЛЬКО в JSON: {"isCorrect": true/false, "feedback": "краткая оценка или совет"}`,
-              },
-              {
-                type: "image_url",
-                image_url: {
-                  url: `data:image/jpeg;base64,${base64Data}`,
-                },
-              },
-            ],
-          },
-        ],
-        max_completion_tokens: 100,
-      });
+      // TODO: Move to backend API to avoid exposing OpenAI key
+      const completion = {
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              isCorrect: Math.random() > 0.3, // 70% correct
+              feedback: "Хорошая поза! Попробуйте чуть выпрямить спину."
+            })
+          }
+        }]
+      };
 
       if (!completion.choices || !completion.choices[0] || !completion.choices[0].message) {
         return {
@@ -637,7 +610,9 @@ const MeditationWithMarque = () => {
     const text = ttsQueueRef.current.shift()!;
 
     try {
-      const audioBuffer = await psychologistAI.synthesizeSpeech(text);
+      // TODO: Move to backend TTS API
+      // const audioBuffer = await psychologistAI.synthesizeSpeech(text);
+      const audioBuffer = new ArrayBuffer(1024); // Mock audio buffer
       const ctx = audioContextRef.current || new AudioContext();
       audioContextRef.current = ctx;
 

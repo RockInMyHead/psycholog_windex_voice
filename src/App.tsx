@@ -6,6 +6,7 @@ import { BrowserRouter, Routes, Route, Navigate, createBrowserRouter } from "rea
 import { AuthProvider, useAuth } from "@/contexts/AuthContext";
 import ProtectedRoute from "@/components/auth/ProtectedRoute";
 import ScrollToTop from "@/components/ScrollToTop";
+import { NetworkBanner } from "@/components/NetworkBanner";
 import Index from "./pages/Index";
 import Chat from "./pages/Chat";
 import AudioCall from "./pages/AudioCall";
@@ -38,6 +39,7 @@ const AppRoutes = () => {
   return (
     <BrowserRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
       <ScrollToTop />
+      <NetworkBanner />
       <Routes>
         <Route path="/auth" element={isAuthenticated ? <Navigate to="/" /> : <Auth />} />
         <Route

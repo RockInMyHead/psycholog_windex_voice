@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback } from 'react';
-import { psychologistAI, type ChatMessage } from '@/services/openai';
+import type { ChatMessage } from '@/services/api';
 import { memoryApi, userProfileApi, type UserProfile, audioCallApi } from '@/services/api';
 
 interface UseLLMProps {
@@ -18,23 +18,61 @@ export const useLLM = ({ userId, callId, onResponseGenerated, onError }: UseLLMP
   const loadUserProfile = useCallback(async () => {
     if (!userId) return;
     try {
-      // Load user profile
-      const profile = await userProfileApi.getUserProfile(userId);
-      userProfileRef.current = profile;
+      // Load user profile - API may return profile directly or { ok: true, data: profile }
+      let profile: UserProfile | null = null;
+      try {
+        const result = await userProfileApi.getUserProfile(userId);
+        // Handle both formats: direct profile or { ok: true, data: profile }
+        if (result && typeof result === 'object') {
+          if ('ok' in result && result.ok && 'data' in result) {
+            profile = result.data as UserProfile | null;
+          } else if ('id' in result || 'userId' in result) {
+            // Direct profile object
+            profile = result as UserProfile;
+          }
+        }
+      } catch (apiError) {
+        // API call failed (404, network error, etc.) - not a fatal error
+        console.warn("[LLM] User profile not found or API error, using defaults:", apiError);
+        profile = null;
+      }
+      
+      // Use profile if available, otherwise use empty/default
+      if (profile) {
+        userProfileRef.current = profile;
+        const profileMemory = buildProfileMemory(profile);
 
-      // Load conversation memory from database (like in regular chat)
-      const existingMemory = await memoryApi.getMemory(userId, "voice");
-      const profileMemory = buildProfileMemory(profile);
+        // Load conversation memory from database (like in regular chat)
+        try {
+          const existingMemory = await memoryApi.getMemory(userId, "voice");
 
-      // Combine profile memory with conversation history
-      memoryRef.current = existingMemory
-        ? `${profileMemory}\n\nИстория предыдущих разговоров:\n${existingMemory}`
-        : profileMemory;
+          // Combine profile memory with conversation history
+          memoryRef.current = existingMemory
+            ? `${profileMemory}\n\nИстория предыдущих разговоров:\n${existingMemory}`
+            : profileMemory;
+        } catch (memoryError) {
+          // Memory load failed - use only profile memory
+          console.warn("[LLM] Failed to load conversation memory, using profile only:", memoryError);
+          memoryRef.current = profileMemory;
+        }
 
-      console.log("[LLM] User profile and conversation memory loaded");
+        console.log("[LLM] User profile and conversation memory loaded");
+      } else {
+        // No profile found - use empty memory (this is normal for new users)
+        console.log("[LLM] No user profile found, using empty memory (new user)");
+        userProfileRef.current = null;
+        try {
+          const existingMemory = await memoryApi.getMemory(userId, "voice");
+          memoryRef.current = existingMemory || "";
+        } catch (memoryError) {
+          console.warn("[LLM] Failed to load conversation memory:", memoryError);
+          memoryRef.current = "";
+        }
+      }
     } catch (error) {
       console.error("[LLM] Error loading user profile and memory:", error);
-      // Fallback to empty profile
+      // Fallback to empty profile - not a fatal error
+      userProfileRef.current = null;
       memoryRef.current = "";
     }
   }, [userId]);
@@ -268,13 +306,35 @@ export const useLLM = ({ userId, callId, onResponseGenerated, onError }: UseLLMP
     console.log(`[LLM] Added user message to conversation`);
 
     try {
-      // Generate response
-      console.log(`[LLM] Calling getVoiceResponse...`);
-      const assistantReply = await psychologistAI.getVoiceResponse(
-        conversationRef.current,
-        memoryRef.current,
-        false
-      );
+      // Generate response via backend API
+      console.log(`[LLM] Calling voice API...`);
+      const response = await fetch('/api/chat/voice-messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          sessionId: String(callId), // Ensure it's a string
+          userId,
+          content: text,
+          role: 'user' // Added missing role field
+        })
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error?.message || `Voice API error: ${response.status}`);
+      }
+
+      const result = await response.json();
+      // Handle both standardized { ok: true, data: { content } } and direct response
+      const assistantReply = result.ok ? result.data?.content : result.content || result.assistantMessage?.content;
+      
+      if (!assistantReply) {
+        throw new Error('No content in assistant response');
+      }
+
       console.log(`[LLM] Got response: "${assistantReply?.substring(0, 50)}..."`);
 
       conversationRef.current.push({ role: "assistant", content: assistantReply });
